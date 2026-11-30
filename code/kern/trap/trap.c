@@ -96,8 +96,99 @@ void print_regs(struct pushregs *gpr)
 extern struct mm_struct *check_mm_struct;
 
 //lab3 请补充你在lab3中的代码
+//lab3 function2 2511592 2513411
+void interrupt_handler(struct trapframe *tf) {
+    uintptr_t cause = tf->cause & ~((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1));
 
-//lab5 function1 YOUR CODE update exception_handler
+    switch (cause) {
+    case IRQ_S_TIMER:
+        clock_set_next_event();
+        ticks++;
+        if (current != NULL)
+        {
+            current->need_resched = 1;
+        }
+        if (ticks % TICK_NUM == 0) {
+            print_ticks();
+        }
+        break;
+    case IRQ_U_SOFT:
+        cprintf("User software interrupt\n");
+        break;
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_H_SOFT:
+        cprintf("Hypervisor software interrupt\n");
+        break;
+    case IRQ_M_SOFT:
+        cprintf("Machine software interrupt\n");
+        break;
+    case IRQ_U_TIMER:
+        cprintf("User timer interrupt\n");
+        break;
+    case IRQ_H_TIMER:
+        cprintf("Hypervisor timer interrupt\n");
+        break;
+    case IRQ_M_TIMER:
+        cprintf("Machine timer interrupt\n");
+        break;
+    case IRQ_U_EXT:
+        cprintf("User external interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    case IRQ_H_EXT:
+        cprintf("Hypervisor external interrupt\n");
+        break;
+    case IRQ_M_EXT:
+        cprintf("Machine external interrupt\n");
+        break;
+    case IRQ_COP:
+        cprintf("Coprocessor interrupt\n");
+        break;
+    case IRQ_HOST:
+        cprintf("Host interrupt\n");
+        break;
+    default:
+        cprintf("Unknown interrupt: cause %lu\n", (unsigned long)cause);
+        print_trapframe(tf);
+        break;
+    }
+}
+
+
+//lab5 function1 2511107 update exception_handler
+void exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        tf->epc += 4;
+        syscall();
+        return;
+    case CAUSE_ILLEGAL_INSTRUCTION:
+    case CAUSE_BREAKPOINT:
+        if (trap_in_kernel(tf))
+        {
+            const char *kind = tf->cause == CAUSE_BREAKPOINT
+                ? "Breakpoint" : "Illegal instruction";
+            cprintf("%s at %p\n", kind, (void *)tf->epc);
+            uint16_t instruction = *(const uint16_t *)tf->epc;
+            tf->epc += (instruction & 3) == 3 ? 4 : 2;
+            return;
+        }
+        break;
+    }
+
+    print_trapframe(tf);
+    if (!trap_in_kernel(tf) && current != NULL)
+    {
+        do_exit(-E_KILLED);
+    }
+    panic("unhandled trap");
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)

@@ -83,6 +83,7 @@ void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
 //lab4 请补充你在lab4中的代码
+static int init_main(void *arg);
 
 //lab5 function2 YOUR CODE update alloc_proc
 
@@ -274,6 +275,16 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
+static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
+{
+    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE - sizeof(struct trapframe));
+    *(proc->tf) = *tf;
+    proc->tf->gpr.a0 = 0;
+    proc->tf->gpr.sp = (esp != 0) ? esp : (uintptr_t)proc->tf;
+    proc->context.ra = (uintptr_t)forkret;
+    proc->context.sp = (uintptr_t)proc->tf;
+}
+
 //lab5 function3 YOUR CODE update copy_mm
 
 
@@ -310,5 +321,77 @@ put_pgdir(struct mm_struct *mm)
 
 //lab5 function2 YOUR CODE
 
+void proc_init(void)
+{
+    static const char idle_name[PROC_NAME_LEN + 1] = "idle";
+    static const char init_name[PROC_NAME_LEN + 1] = "init";
 
+    list_init(&proc_list);
+    for (size_t i = 0; i < HASH_LIST_SIZE; i++)
+    {
+        list_init(&hash_list[i]);
+    }
 
+    idleproc = alloc_proc();
+    if (idleproc == NULL)
+    {
+        panic("cannot allocate idleproc");
+    }
+    idleproc->pid = 0;
+    idleproc->state = PROC_RUNNABLE;
+    idleproc->kstack = (uintptr_t)bootstack;
+    idleproc->need_resched = 1;
+    set_proc_name(idleproc, idle_name);
+    current = idleproc;
+    nr_process = 1;
+
+    int pid = kernel_thread(init_main, NULL, 0);
+    if (pid <= 0)
+    {
+        panic("cannot create initproc");
+    }
+    initproc = find_proc(pid);
+    assert(idleproc != NULL && idleproc->pid == 0);
+    assert(initproc != NULL && initproc->pid == 1);
+    set_proc_name(initproc, init_name);
+}
+
+//LAB4 function3 2511107
+void cpu_idle(void)
+{
+    // idleproc 在这里等待调度请求。启动时 proc_init 已把它的标记设为 1。
+    while (1)
+    {
+        if (current->need_resched)
+        {
+            schedule();
+        }
+    }
+}
+
+void proc_run(struct proc_struct *proc)
+{
+    // 目标已经在运行，无需切换。
+    if (proc == current)
+    {
+        return;
+    }
+
+    bool intr_flag;
+    // 先记住中断开关的原状态，再关中断，避免切换到一半被打断。
+    local_intr_save(intr_flag);
+    // 留下旧进程的指针，接下来还要把它的寄存器存进它自己的 PCB。
+    struct proc_struct *prev = current;
+    current = proc;
+
+    // satp 高位选择 Sv39，低位填根页表的物理页号（物理地址右移 12 位）。
+    // Lab4 的内核线程共享根页表，切换时仍从目标进程的 PCB 读取 pgdir。
+    write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
+                        (proc->pgdir >> RISCV_PGSHIFT));
+    // 刷新缓存的地址翻译结果，使后续访问使用当前页表。
+    flush_tlb();
+    // 保存旧进程的寄存器，加载目标进程的寄存器和栈指针。
+    switch_to(&prev->context, &proc->context);
+    // 发起这次切换的进程被切回来后，才在自己的栈上接着恢复中断状态。
+    local_intr_restore(intr_flag);
+}
