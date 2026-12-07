@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
+#ifdef COW_TEST
+#include <cow_test.h>
+#endif
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -322,7 +325,43 @@ static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapfram
     proc->context.sp = (uintptr_t)proc->tf;
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    struct mm_struct *src = current->mm;
+    if (src == NULL)
+        return 0;
+
+    struct mm_struct *mm = src;
+    if (!(clone_flags & CLONE_VM))
+    {
+        mm = mm_create();
+        if (mm == NULL)
+            return -E_NO_MEM;
+
+        int ret = setup_pgdir(mm);
+        if (ret != 0)
+        {
+            mm_destroy(mm);
+            return ret;
+        }
+
+        lock_mm(src);
+        ret = dup_mmap(mm, src);
+        unlock_mm(src);
+        if (ret != 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+            return ret;
+        }
+    }
+
+    mm_count_inc(mm);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+}
 
 
 
@@ -387,7 +426,8 @@ found:
     }
     if (code_store != NULL)
     {
-        *code_store = proc->exit_code;
+        if (!copy_to_user(mm, code_store, &proc->exit_code, sizeof(*code_store)))
+            return -E_INVAL;
     }
     local_intr_save(intr_flag);
     {
@@ -654,7 +694,39 @@ kernel_execve(const char *name, unsigned char *binary, size_t size)
 }
 
 
-//lab5 function3 YOUR CODE
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    if (nr_process >= MAX_PROCESS)
+        return -E_NO_FREE_PROC;
+    struct proc_struct *proc = alloc_proc();
+    if (proc == NULL)
+        return -E_NO_MEM;
+
+    proc->parent = current;
+    int ret = setup_kstack(proc);
+    if (ret != 0)
+        goto free_proc;
+    ret = copy_mm(clone_flags, proc);
+    if (ret != 0)
+    {
+        put_kstack(proc);
+        goto free_proc;
+    }
+    copy_thread(proc, stack, tf);
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    int pid = proc->pid = get_pid();
+    hash_proc(proc);
+    set_links(proc);
+    wakeup_proc(proc);
+    local_intr_restore(intr_flag);
+    return pid;
+
+free_proc:
+    kfree(proc);
+    return ret;
+}
 
 
 //lab5 function4 2513411
@@ -790,6 +862,9 @@ static int init_main(void *arg)
     size_t nr_free_pages_store = nr_free_pages();
     size_t kernel_allocated_store = kallocated();
 
+#ifdef COW_TEST
+    cow_kernel_tests();
+#endif
     int pid = kernel_thread(user_main, NULL, 0);
     if (pid <= 0)
     {

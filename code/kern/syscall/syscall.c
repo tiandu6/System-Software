@@ -6,6 +6,9 @@
 #include <pmm.h>
 #include <vmm.h>
 #include <error.h>
+#ifdef COW_TEST
+#include <cow_test.h>
+#endif
 
 //lab5 function1 2511107
 static int sys_exit(uint64_t arg[])
@@ -72,6 +75,9 @@ static int sys_pgdir(uint64_t arg[])
 }
 
 static int (*syscalls[])(uint64_t arg[]) = {
+#ifdef COW_TEST
+    [SYS_cow_test_event]    cow_test_event,
+#endif
     [SYS_exit]              sys_exit,
     [SYS_fork]              sys_fork,
     [SYS_wait]              sys_wait,

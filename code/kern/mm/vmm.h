@@ -61,6 +61,7 @@ extern struct mm_struct *check_mm_struct;
 
 bool user_mem_check(struct mm_struct *mm, uintptr_t start, size_t len, bool write);
 bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len, bool writable);
+int cow_store_fault(struct mm_struct *mm, uintptr_t addr);
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len);
 
 static inline int

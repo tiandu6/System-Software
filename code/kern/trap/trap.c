@@ -164,6 +164,11 @@ void exception_handler(struct trapframe *tf)
 {
     switch (tf->cause)
     {
+    case CAUSE_STORE_PAGE_FAULT:
+        if (!trap_in_kernel(tf) && current != NULL &&
+            cow_store_fault(current->mm, tf->tval) == 0)
+            return;
+        break;
     case CAUSE_USER_ECALL:
         tf->epc += 4;
         syscall();

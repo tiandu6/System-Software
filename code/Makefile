@@ -7,7 +7,11 @@ V       := @
 
 # try to infer the correct GCCPREFX
 ifndef GCCPREFIX
+ifneq ($(shell command -v riscv64-unknown-elf-gcc),)
 GCCPREFIX := riscv64-unknown-elf-
+else
+GCCPREFIX := riscv64-linux-gnu-
+endif
 endif
 
 # try to infer the correct QEMU
@@ -35,6 +39,7 @@ GDB		:= $(GCCPREFIX)gdb
 CC		:= $(GCCPREFIX)gcc
 CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
+CFLAGS	+= -fno-pie -fno-pic -mno-relax
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
 CTYPE	:= c S
@@ -94,6 +99,10 @@ match = $(shell echo $(2) | $(AWK) '{for(i=1;i<=NF;i++){if(match("$(1)","^"$$(i)
 INCLUDE	+= libs/
 
 CFLAGS	+= $(addprefix -I,$(INCLUDE))
+
+ifeq ($(COW_TEST),1)
+CFLAGS += -DCOW_TEST -Itools/cow
+endif
 
 LIBDIR	+= libs
 
@@ -192,7 +201,7 @@ $(call create_target,ucore.img)
 
 $(call finish_all)
 
-IGNORE_ALLDEPS	= clean \
+IGNORE_ALLDEPS	= cow-test clean \
 				  dist-clean \
 				  grade \
 				  touch \
@@ -248,10 +257,16 @@ run-%: build-%
 run-nox-%: build-%
 	$(V)$(QEMU) -serial mon:stdio $(QEMUOPTS) -nographic
 
-build-%: touch
+# TEST is embedded in proc.o. A clock adjustment during grading can make
+# even a freshly compiled object look older than the preceding test image.
+build-%:
+	$(V)$(RM) $(OBJDIR)/kern/process/proc.o $(kernel) $(UCOREIMG)
 	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size"
 
-.PHONY: grade touch
+.PHONY: grade touch cow-test
+cow-test:
+	$(V)python3 tools/cow/run.py
+
 
 GRADE_GDB_IN	:= .gdb.in
 GRADE_QEMU_OUT	:= .qemu.out
