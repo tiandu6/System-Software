@@ -11,6 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <unistd.h>
+#ifdef COW_TEST
+#include <cow_test.h>
+#endif
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -81,6 +85,38 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
+//lab4 请补充你在lab4中的代码
+static int init_main(void *arg);
+
+//lab5 function2 2513411 update alloc_proc
+static struct proc_struct *
+alloc_proc(void)
+{
+    struct proc_struct *proc = kmalloc(sizeof(struct proc_struct));
+    if (proc != NULL)
+    {
+        proc->state = PROC_UNINIT;
+        proc->pid = -1;
+        proc->runs = 0;
+        proc->kstack = 0;
+        proc->need_resched = 0;
+        proc->parent = NULL;
+        proc->mm = NULL;
+        memset(&(proc->context), 0, sizeof(struct context));
+        proc->tf = NULL;
+        proc->pgdir = boot_pgdir_pa;
+        proc->flags = 0;
+        memset(proc->name, 0, PROC_NAME_LEN + 1);
+        list_init(&(proc->list_link));
+        list_init(&(proc->hash_link));
+        proc->exit_code = 0;
+        proc->wait_state = 0;
+        proc->cptr = proc->yptr = proc->optr = NULL;
+    }
+    return proc;
+}
+
+
 // set_proc_name - set the name of proc
 char *
 set_proc_name(struct proc_struct *proc, const char *name)
@@ -96,6 +132,40 @@ get_proc_name(struct proc_struct *proc)
     static char name[PROC_NAME_LEN + 1];
     memset(name, 0, sizeof(name));
     return memcpy(name, proc->name, PROC_NAME_LEN);
+}
+
+// set_links - set the relation links of process
+static void
+set_links(struct proc_struct *proc)
+{
+    list_add(&proc_list, &(proc->list_link));
+    proc->yptr = NULL;
+    if ((proc->optr = proc->parent->cptr) != NULL)
+    {
+        proc->optr->yptr = proc;
+    }
+    proc->parent->cptr = proc;
+    nr_process++;
+}
+
+// remove_links - clean the relation links of process
+static void
+remove_links(struct proc_struct *proc)
+{
+    list_del(&(proc->list_link));
+    if (proc->optr != NULL)
+    {
+        proc->optr->yptr = proc->yptr;
+    }
+    if (proc->yptr != NULL)
+    {
+        proc->yptr->optr = proc->optr;
+    }
+    else
+    {
+        proc->parent->cptr = proc->optr;
+    }
+    nr_process--;
 }
 
 // get_pid - alloc a unique pid for process
@@ -142,6 +212,10 @@ get_pid(void)
 }
 
 
+
+
+
+
 // forkret -- the first kernel entry point of a new thread/process
 // NOTE: the addr of forkret is setted in copy_thread function
 //       after switch_to, the current proc will execute here.
@@ -156,6 +230,13 @@ static void
 hash_proc(struct proc_struct *proc)
 {
     list_add(hash_list + pid_hashfn(proc->pid), &(proc->hash_link));
+}
+
+// unhash_proc - delete proc from proc hash_list
+static void
+unhash_proc(struct proc_struct *proc)
+{
+    list_del(&(proc->hash_link));
 }
 
 // find_proc - find proc frome proc hash_list according to pid
@@ -175,6 +256,19 @@ find_proc(int pid)
         }
     }
     return NULL;
+}
+
+//lab5 function2 2513411 update kernel_thread
+int
+kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+{
+    struct trapframe tf;
+    memset(&tf, 0, sizeof(struct trapframe));
+    tf.gpr.s0 = (uintptr_t)fn;
+    tf.gpr.s1 = (uintptr_t)arg;
+    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~(uintptr_t)SSTATUS_SIE;
+    tf.epc = (uintptr_t)kernel_thread_entry;
+    return do_fork(clone_flags | CLONE_VM, 0, &tf);
 }
 
 
@@ -198,120 +292,599 @@ put_kstack(struct proc_struct *proc)
     free_pages(kva2page((void *)(proc->kstack)), KSTACKPAGE);
 }
 
-
-// do_exit - called by sys_exit
-//   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
-//   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
-//   3. call scheduler to switch to other process
-int do_exit(int error_code)
-{
-    panic("process exit!!.\n");
-}
-
-// init_main - the second kernel thread used to create user_main kernel threads
+// setup_pgdir - alloc one page as PDT
 static int
-init_main(void *arg)
+setup_pgdir(struct mm_struct *mm)
 {
-    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
-    cprintf("To U: \"%s\".\n", (const char *)arg);
-    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
-    return 0;
-}
-
-//LAB4 function2 2513411
-static struct proc_struct *alloc_proc(void)
-{
-    struct proc_struct *proc = kmalloc(sizeof(*proc));//在内核中申请 size 字节的内存，返回这块内存的地址，失败返回 NULL
-    if (proc != NULL)
+    struct Page *page;
+    if ((page = alloc_page()) == NULL)
     {
-        memset(proc, 0, sizeof(*proc));//把从 ptr 开始的 size 个字节，都填成指定的值
-        proc->state = PROC_UNINIT;
-        proc->pid = -1;
-        proc->pgdir = boot_pgdir_pa;//记录这个进程要使用哪张根页表。=启动时建立的内核根页表的物理地址
-        list_init(&proc->list_link);
-        list_init(&proc->hash_link);
+        return -E_NO_MEM;
     }
-    return proc;
+    pde_t *pgdir = page2kva(page);
+    memcpy(pgdir, boot_pgdir_va, PGSIZE);
+
+    mm->pgdir = pgdir;
+    return 0;
 }
 
-static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+// put_pgdir - free the memory space of PDT
+static void
+put_pgdir(struct mm_struct *mm)
 {
-    // Lab4 只创建共享内核地址空间的线程。
-    return 0;
+    free_page(kva2page(mm->pgdir));
 }
 
 static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
 {
-    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE) - 1;
-    *proc->tf = *tf;
+    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE - sizeof(struct trapframe));
+    *(proc->tf) = *tf;
     proc->tf->gpr.a0 = 0;
-    proc->tf->gpr.sp = esp != 0 ? esp : (uintptr_t)proc->tf;
+    proc->tf->gpr.sp = (esp != 0) ? esp : (uintptr_t)proc->tf;
     proc->context.ra = (uintptr_t)forkret;
     proc->context.sp = (uintptr_t)proc->tf;
 }
 
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    struct mm_struct *src = current->mm;
+    if (src == NULL)
+        return 0;
+
+    struct mm_struct *mm = src;
+    if (!(clone_flags & CLONE_VM))
+    {
+        mm = mm_create();
+        if (mm == NULL)
+            return -E_NO_MEM;
+
+        int ret = setup_pgdir(mm);
+        if (ret != 0)
+        {
+            mm_destroy(mm);
+            return ret;
+        }
+
+        lock_mm(src);
+        ret = dup_mmap(mm, src);
+        unlock_mm(src);
+        if (ret != 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+            return ret;
+        }
+    }
+
+    mm_count_inc(mm);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+}
+
+
+
+//lab5 function2 2513411
+int
+do_wait(int pid, int *code_store)
+{
+    struct mm_struct *mm = current->mm;
+    if (code_store != NULL)
+    {
+        if (!user_mem_check(mm, (uintptr_t)code_store, sizeof(int), 1))
+        {
+            return -E_INVAL;
+        }
+    }
+
+    struct proc_struct *proc;
+    bool intr_flag, haskid;
+repeat:
+    haskid = 0;
+    if (pid != 0)
+    {
+        proc = find_proc(pid);
+        if (proc != NULL && proc->parent == current)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    else
+    {
+        proc = current->cptr;
+        for (; proc != NULL; proc = proc->optr)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    if (haskid)
+    {
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        schedule();
+        if (current->flags & PF_EXITING)
+        {
+            do_exit(-E_KILLED);
+        }
+        goto repeat;
+    }
+    return -E_BAD_PROC;
+
+found:
+    if (proc == idleproc || proc == initproc)
+    {
+        panic("wait idleproc or initproc.\n");
+    }
+    if (code_store != NULL)
+    {
+        if (!copy_to_user(mm, code_store, &proc->exit_code, sizeof(*code_store)))
+            return -E_INVAL;
+    }
+    local_intr_save(intr_flag);
+    {
+        unhash_proc(proc);
+        remove_links(proc);
+    }
+    local_intr_restore(intr_flag);
+    put_kstack(proc);
+    kfree(proc);
+    return 0;
+}
+
+static int
+load_icode(unsigned char *binary, size_t size)
+{
+    if (current->mm != NULL)
+    {
+        panic("load_icode: current->mm must be empty.\n");
+    }
+
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm;
+    if (binary == NULL || size < sizeof(struct elfhdr))
+    {
+        return -E_INVAL_ELF;
+    }
+    if ((mm = mm_create()) == NULL)
+    {
+        goto bad_mm;
+    }
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_pgdir_cleanup_mm;
+    }
+
+    struct Page *page = NULL;
+    struct elfhdr *elf = (struct elfhdr *)binary;
+    if (elf->e_magic != ELF_MAGIC)
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+    if (elf->e_phoff > size ||
+        (size - elf->e_phoff) / sizeof(struct proghdr) < elf->e_phnum)
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+
+    struct proghdr *ph = (struct proghdr *)(binary + elf->e_phoff);
+    struct proghdr *ph_end = ph + elf->e_phnum;
+    uint32_t vm_flags, perm;
+    for (; ph < ph_end; ph++)
+    {
+        if (ph->p_type != ELF_PT_LOAD)
+        {
+            continue;
+        }
+        if (ph->p_filesz > ph->p_memsz || ph->p_va + ph->p_memsz < ph->p_va)
+        {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+        if (ph->p_offset > size || size - ph->p_offset < ph->p_filesz)
+        {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+        if (ph->p_memsz == 0)
+        {
+            continue;
+        }
+
+        vm_flags = 0;
+        perm = PTE_U | PTE_V;
+        if (ph->p_flags & ELF_PF_X)
+        {
+            vm_flags |= VM_EXEC;
+            perm |= PTE_X;
+        }
+        if (ph->p_flags & ELF_PF_W)
+        {
+            vm_flags |= VM_WRITE;
+            perm |= PTE_W | PTE_R;
+        }
+        if (ph->p_flags & ELF_PF_R)
+        {
+            vm_flags |= VM_READ;
+            perm |= PTE_R;
+        }
+
+        if ((ret = mm_map(mm, ph->p_va, ph->p_memsz, vm_flags, NULL)) != 0)
+        {
+            goto bad_cleanup_mmap;
+        }
+
+        unsigned char *from = binary + ph->p_offset;
+        size_t off, copy_size;
+        uintptr_t start = ph->p_va, end, la = ROUNDDOWN(start, PGSIZE);
+
+        ret = -E_NO_MEM;
+        end = ph->p_va + ph->p_filesz;
+        while (start < end)
+        {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL)
+            {
+                goto bad_cleanup_mmap;
+            }
+            off = start - la;
+            copy_size = PGSIZE - off;
+            la += PGSIZE;
+            if (end < la)
+            {
+                copy_size -= la - end;
+            }
+            memset(page2kva(page), 0, PGSIZE);
+            memcpy(page2kva(page) + off, from, copy_size);
+            start += copy_size;
+            from += copy_size;
+        }
+
+        end = ph->p_va + ph->p_memsz;
+        if (start < la)
+        {
+            if (start == end)
+            {
+                continue;
+            }
+            off = start + PGSIZE - la;
+            copy_size = PGSIZE - off;
+            if (end < la)
+            {
+                copy_size -= la - end;
+            }
+            memset(page2kva(page) + off, 0, copy_size);
+            start += copy_size;
+            assert((end < la && start == end) || (end >= la && start == la));
+        }
+        while (start < end)
+        {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL)
+            {
+                goto bad_cleanup_mmap;
+            }
+            off = start - la;
+            copy_size = PGSIZE - off;
+            la += PGSIZE;
+            if (end < la)
+            {
+                copy_size -= la - end;
+            }
+            memset(page2kva(page), 0, PGSIZE);
+            start += copy_size;
+        }
+    }
+
+    vm_flags = VM_READ | VM_WRITE | VM_STACK;
+    if ((ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE, vm_flags, NULL)) != 0)
+    {
+        goto bad_cleanup_mmap;
+    }
+    for (int i = 1; i <= 4; i++)
+    {
+        if ((page = pgdir_alloc_page(mm->pgdir, USTACKTOP - i * PGSIZE,
+                                     PTE_U | PTE_R | PTE_W | PTE_V)) == NULL)
+        {
+            ret = -E_NO_MEM;
+            goto bad_cleanup_mmap;
+        }
+        memset(page2kva(page), 0, PGSIZE);
+    }
+
+    mm_count_inc(mm);
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    lsatp(PADDR(mm->pgdir));
+    flush_tlb();
+
+    struct trapframe *tf = current->tf;
+    if (tf == NULL)
+    {
+        tf = (struct trapframe *)(current->kstack + KSTACKSIZE - sizeof(struct trapframe));
+        current->tf = tf;
+    }
+    uintptr_t sstatus = read_csr(sstatus);
+    memset(tf, 0, sizeof(struct trapframe));
+    tf->gpr.sp = USTACKTOP;
+    tf->epc = elf->e_entry;
+    tf->status = (sstatus & ~(uintptr_t)(SSTATUS_SPP | SSTATUS_SIE)) | SSTATUS_SPIE;
+
+    ret = 0;
+out:
+    return ret;
+bad_cleanup_mmap:
+    exit_mmap(mm);
+bad_elf_cleanup_pgdir:
+    put_pgdir(mm);
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    goto out;
+}
+
+int
+do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
+{
+    struct mm_struct *mm = current->mm;
+    if (len != 0 && !user_mem_check(mm, (uintptr_t)name, len, 0))
+    {
+        return -E_INVAL;
+    }
+    if (len > PROC_NAME_LEN)
+    {
+        len = PROC_NAME_LEN;
+    }
+
+    char local_name[PROC_NAME_LEN + 1];
+    memset(local_name, 0, sizeof(local_name));
+    if (len != 0)
+    {
+        memcpy(local_name, name, len);
+    }
+
+    if (mm != NULL)
+    {
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa;
+    }
+
+    int ret;
+    if ((ret = load_icode(binary, size)) != 0)
+    {
+        goto execve_exit;
+    }
+    set_proc_name(current, local_name);
+    return 0;
+
+execve_exit:
+    do_exit(ret);
+    panic("already exit: %e.\n", ret);
+}
+
+static int
+kernel_execve(const char *name, unsigned char *binary, size_t size)
+{
+    int64_t ret = 0, len = strlen(name);
+    current->tf = (struct trapframe *)(current->kstack + KSTACKSIZE - sizeof(struct trapframe));
+    ret = do_execve(name, len, binary, size);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    intr_disable();
+    forkrets(current->tf);
+    panic("kernel_execve: forkrets returned.\n");
+}
+
+
 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
 {
     if (nr_process >= MAX_PROCESS)
-    {
         return -E_NO_FREE_PROC;
-    }
-
     struct proc_struct *proc = alloc_proc();
     if (proc == NULL)
-    {
         return -E_NO_MEM;
-    }
-    proc->parent = current;
 
-    int ret = setup_kstack(proc);//为新进程申请自己的内核栈 
-                                //申请失败，就跳到 free_proc，释放刚申请的 PCB
+    proc->parent = current;
+    int ret = setup_kstack(proc);
     if (ret != 0)
-    {
         goto free_proc;
-    }
     ret = copy_mm(clone_flags, proc);
     if (ret != 0)
     {
-        goto free_stack;
+        put_kstack(proc);
+        goto free_proc;
     }
     copy_thread(proc, stack, tf);
 
     bool intr_flag;
     local_intr_save(intr_flag);
-    proc->pid = get_pid();
+    int pid = proc->pid = get_pid();
     hash_proc(proc);
-    list_add_before(&proc_list, &proc->list_link);
-    nr_process++;
+    set_links(proc);
     wakeup_proc(proc);
     local_intr_restore(intr_flag);
-    return proc->pid;
+    return pid;
 
-free_stack:
-    put_kstack(proc);
 free_proc:
     kfree(proc);
     return ret;
-
-//     | 调用顺序 | 作用 |
-// |---|---|
-// | `alloc_proc()` | 给新线程申请 PCB，并由 `do_fork()` 把当前的 `idleproc` 记为它的父进程。 |
-// | `setup_kstack()` | 通过 `alloc_pages()` 给新线程申请自己的内核栈。 |
-// | `copy_mm()` | 本实验的内核线程共享内核地址空间，这里直接返回成功。 |
-// | `copy_thread()` | 把临时 `trapframe` 复制到新栈上，设置 `context.ra` 和 `context.sp`，让线程第一次被切到时能从 `forkret` 开始。 |
-// | `get_pid()` → `hash_proc()` → `list_add_before()` | 给新线程分配 PID `1`，把同一份 PCB 加入哈希表和进程链表，然后把进程总数加到 `2`。这段登记过程有本地中断保护。 |
-// | `wakeup_proc()` | 把新线程设为 `PROC_RUNNABLE`，然后 `do_fork()` 恢复原中断状态并返回新线程的 PID。 |
 }
 
-int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+
+//lab5 function4 2513411
+int
+do_exit(int error_code)
 {
-    struct trapframe tf;
-    memset(&tf, 0, sizeof(tf));
-    tf.gpr.s0 = (uintptr_t)fn;
-    tf.gpr.s1 = (uintptr_t)arg;
-    tf.epc = (uintptr_t)kernel_thread_entry;
-    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~SSTATUS_SIE;
-    return do_fork(clone_flags, 0, &tf);
+    if (current == idleproc)
+    {
+        panic("idleproc exit.\n");
+    }
+    if (current == initproc)
+    {
+        panic("initproc exit.\n");
+    }
+
+    struct mm_struct *mm = current->mm;
+    if (mm != NULL)
+    {
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa;
+    }
+
+    current->state = PROC_ZOMBIE;
+    current->exit_code = error_code;
+
+    bool intr_flag;
+    struct proc_struct *proc;
+    local_intr_save(intr_flag);
+    {
+        proc = current->parent;
+        if (proc != NULL && proc->wait_state == WT_CHILD)
+        {
+            wakeup_proc(proc);
+        }
+        while (current->cptr != NULL)
+        {
+            proc = current->cptr;
+            current->cptr = proc->optr;
+
+            proc->yptr = NULL;
+            if ((proc->optr = initproc->cptr) != NULL)
+            {
+                initproc->cptr->yptr = proc;
+            }
+            proc->parent = initproc;
+            initproc->cptr = proc;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                if (initproc->wait_state == WT_CHILD)
+                {
+                    wakeup_proc(initproc);
+                }
+            }
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    schedule();
+    panic("do_exit will not return!! %d.\n", current->pid);
+}
+
+int
+do_yield(void)
+{
+    current->need_resched = 1;
+    return 0;
+}
+
+int
+do_kill(int pid)
+{
+    struct proc_struct *proc;
+    if ((proc = find_proc(pid)) != NULL)
+    {
+        if (!(proc->flags & PF_EXITING))
+        {
+            proc->flags |= PF_EXITING;
+            if (proc->wait_state & WT_INTERRUPTED)
+            {
+                wakeup_proc(proc);
+            }
+            return 0;
+        }
+        return -E_KILLED;
+    }
+    return -E_INVAL;
+}
+
+
+#define __KERNEL_EXECVE(name, binary, size) ({           \
+    cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
+            current->pid, name);                         \
+    kernel_execve(name, binary, (size_t)(size));         \
+})
+
+#define KERNEL_EXECVE(x) ({                                    \
+    extern unsigned char _binary_obj___user_##x##_out_start[], \
+        _binary_obj___user_##x##_out_size[];                   \
+    __KERNEL_EXECVE(#x, _binary_obj___user_##x##_out_start,    \
+                    _binary_obj___user_##x##_out_size);        \
+})
+
+#define __KERNEL_EXECVE2(x, xstart, xsize) ({   \
+    extern unsigned char xstart[], xsize[];     \
+    __KERNEL_EXECVE(#x, xstart, (size_t)xsize); \
+})
+
+#define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
+
+
+//lab5 function2 2513411
+static int
+user_main(void *arg)
+{
+#ifdef TEST
+    KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    KERNEL_EXECVE(exit);
+#endif
+    panic("user_main execve failed.\n");
+}
+
+static int init_main(void *arg)
+{
+    size_t nr_free_pages_store = nr_free_pages();
+    size_t kernel_allocated_store = kallocated();
+
+#ifdef COW_TEST
+    cow_kernel_tests();
+#endif
+    int pid = kernel_thread(user_main, NULL, 0);
+    if (pid <= 0)
+    {
+        panic("create user_main failed.\n");
+    }
+
+    while (do_wait(0, NULL) == 0)
+    {
+        schedule();
+    }
+
+    cprintf("all user-mode processes have quit.\n");
+    assert(initproc->cptr == NULL && initproc->yptr == NULL && initproc->optr == NULL);
+    assert(nr_process == 2);
+    assert(list_next(&proc_list) == &(initproc->list_link));
+    assert(list_prev(&proc_list) == &(initproc->list_link));
+    assert(kernel_allocated_store == kallocated());
+    (void)nr_free_pages_store;
+    cprintf("init check memory pass.\n");
+    return 0;
 }
 
 void proc_init(void)
@@ -333,21 +906,21 @@ void proc_init(void)
     idleproc->pid = 0;
     idleproc->state = PROC_RUNNABLE;
     idleproc->kstack = (uintptr_t)bootstack;
-    idleproc->need_resched = 1;//给 idle 进程标记“需要调度”
+    idleproc->need_resched = 1;
     set_proc_name(idleproc, idle_name);
     current = idleproc;
     nr_process = 1;
 
-    int pid = kernel_thread(init_main, "Hello world!!", 0);
-    if (pid < 0)
+    int pid = kernel_thread(init_main, NULL, 0);
+    if (pid <= 0)
     {
         panic("cannot create initproc");
     }
     initproc = find_proc(pid);
-    assert(initproc != NULL);
+    assert(idleproc != NULL && idleproc->pid == 0);
+    assert(initproc != NULL && initproc->pid == 1);
     set_proc_name(initproc, init_name);
 }
-
 
 //LAB4 function3 2511107
 void cpu_idle(void)

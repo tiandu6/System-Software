@@ -1,14 +1,20 @@
-PROJ	:= lab4
+PROJ	:= lab5
 EMPTY	:=
 SPACE	:= $(EMPTY) $(EMPTY)
 SLASH	:= /
 
 V       := @
 
+# try to infer the correct GCCPREFX
 ifndef GCCPREFIX
+ifneq ($(shell command -v riscv64-unknown-elf-gcc),)
 GCCPREFIX := riscv64-unknown-elf-
+else
+GCCPREFIX := riscv64-linux-gnu-
+endif
 endif
 
+# try to infer the correct QEMU
 ifndef QEMU
 QEMU := qemu-system-riscv64
 endif
@@ -24,6 +30,7 @@ endif
 .DELETE_ON_ERROR:
 
 # define compiler and flags
+
 HOSTCC		:= gcc
 HOSTCFLAGS	:= -Wall -O2
 
@@ -32,13 +39,14 @@ GDB		:= $(GCCPREFIX)gdb
 CC		:= $(GCCPREFIX)gcc
 CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
+CFLAGS	+= -fno-pie -fno-pic -mno-relax
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld
 LDFLAGS	:= -m elf64lriscv
-LDFLAGS	+= -nostdlib --gc-sections --print-gc-sections
+LDFLAGS	+= -nostdlib --gc-sections
 
 OBJCOPY := $(GCCPREFIX)objcopy
 OBJDUMP := $(GCCPREFIX)objdump
@@ -64,6 +72,8 @@ include tools/function.mk
 
 listf_cc = $(call listf,$(1),$(CTYPE))
 
+USER_PREFIX	:= __user_
+
 # for cc
 add_files_cc = $(call add_files,$(1),$(CC),$(CFLAGS) $(3),$(2),$(4))
 create_target_cc = $(call create_target,$(1),$(2),$(3),$(CC),$(CFLAGS))
@@ -77,6 +87,8 @@ objfile = $(call toobj,$(1))
 asmfile = $(call cgtype,$(call toobj,$(1)),o,asm)
 outfile = $(call cgtype,$(call toobj,$(1)),o,out)
 symfile = $(call cgtype,$(call toobj,$(1)),o,sym)
+filename = $(basename $(notdir $(1)))
+ubinfile = $(call outfile,$(addprefix $(USER_PREFIX),$(call filename,$(1))))
 
 # for match pattern
 match = $(shell echo $(2) | $(AWK) '{for(i=1;i<=NF;i++){if(match("$(1)","^"$$(i)"$$")){exit 1;}}}'; echo $$?)
@@ -88,10 +100,44 @@ INCLUDE	+= libs/
 
 CFLAGS	+= $(addprefix -I,$(INCLUDE))
 
+ifeq ($(COW_TEST),1)
+CFLAGS += -DCOW_TEST -Itools/cow
+endif
+
 LIBDIR	+= libs
 
-# Lab4 uses inline SBI calls and the kernel's readline implementation.
-$(call add_files_cc,$(filter-out libs/sbi.c libs/readline.c,$(call listf_cc,$(LIBDIR))),libs,)
+$(call add_files_cc,$(call listf_cc,$(LIBDIR)),libs,)
+
+# -------------------------------------------------------------------
+# user programs
+
+UINCLUDE	+= user/include/ \
+			   user/libs/
+
+USRCDIR		+= user
+
+ULIBDIR		+= user/libs
+
+UCFLAGS		+= $(addprefix -I,$(UINCLUDE))
+USER_BINS	:=
+
+$(call add_files_cc,$(call listf_cc,$(ULIBDIR)),ulibs,$(UCFLAGS))
+$(call add_files_cc,$(call listf_cc,$(USRCDIR)),uprog,$(UCFLAGS))
+
+UOBJS	:= $(call read_packet,ulibs libs)
+
+define uprog_ld
+__user_bin__ := $$(call ubinfile,$(1))
+USER_BINS += $$(__user_bin__)
+$$(__user_bin__): tools/user.ld
+$$(__user_bin__): $$(UOBJS)
+$$(__user_bin__): $(1) | $$$$(dir $$$$@)
+	$(V)$(LD) $(LDFLAGS) -T tools/user.ld -o $$@ $$(UOBJS) $(1)
+	@$(OBJDUMP) -S $$@ > $$(call cgtype,$$<,o,asm)
+	@$(OBJDUMP) -t $$@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$$$/d' > $$(call cgtype,$$<,o,sym)
+endef
+
+$(foreach p,$(call read_packet,uprog),$(eval $(call uprog_ld,$(p))))
 
 # -------------------------------------------------------------------
 # kernel
@@ -100,10 +146,12 @@ KINCLUDE	+= kern/debug/ \
 			   kern/driver/ \
 			   kern/trap/ \
 			   kern/mm/ \
+			   kern/libs/ \
 			   kern/sync/ \
-			   kern/fs/ \
+			   kern/fs/    \
 			   kern/process \
-			   kern/schedule
+			   kern/schedule \
+			   kern/syscall
 
 KSRCDIR		+= kern/init \
 			   kern/libs \
@@ -111,9 +159,11 @@ KSRCDIR		+= kern/init \
 			   kern/driver \
 			   kern/trap \
 			   kern/mm \
-			   kern/fs \
+			   kern/sync \
+			   kern/fs    \
 			   kern/process \
-			   kern/schedule
+			   kern/schedule \
+			   kern/syscall
 
 KCFLAGS		+= $(addprefix -I,$(KINCLUDE))
 
@@ -126,15 +176,16 @@ kernel = $(call totarget,kernel)
 
 $(kernel): tools/kernel.ld
 
-$(kernel): $(KOBJS)
+$(kernel): $(KOBJS) $(USER_BINS)
 	@echo + ld $@
-	$(V)$(LD) $(LDFLAGS) -T tools/kernel.ld -o $@ $(KOBJS)
+	$(V)$(LD) $(LDFLAGS) -T tools/kernel.ld -o $@ $(KOBJS) --format=binary $(USER_BINS) --format=default
 	@$(OBJDUMP) -S $@ > $(call asmfile,kernel)
 	@$(OBJDUMP) -t $@ | $(SED) '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(call symfile,kernel)
 
 $(call create_target,kernel)
 
 # -------------------------------------------------------------------
+
 # create ucore.img
 UCOREIMG	:= $(call totarget,ucore.img)
 
@@ -150,11 +201,13 @@ $(call create_target,ucore.img)
 
 $(call finish_all)
 
-IGNORE_ALLDEPS	= clean \
+IGNORE_ALLDEPS	= cow-test clean \
 				  dist-clean \
 				  grade \
 				  touch \
 				  print-.+ \
+				  run-.+ \
+				  build-.+ \
 				  handin
 
 ifeq ($(call match,$(MAKECMDGOALS),$(IGNORE_ALLDEPS)),0)
@@ -166,6 +219,8 @@ endif
 TARGETS: $(TARGETS)
 
 .DEFAULT_GOAL := TARGETS
+
+QEMUOPTS = -hda $(UCOREIMG) -drive file=$(SWAPIMG),media=disk,cache=writeback
 
 .PHONY: qemu spike
 qemu: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
@@ -190,20 +245,38 @@ gdb:
     -ex 'set arch riscv:rv64' \
     -ex 'target remote localhost:1234'
 
-spike: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
+spike: $(UCOREIMG)
 	$(V)$(SPIKE) $(UCOREIMG)
 
-.PHONY: grade touch
+RUN_PREFIX	:= _binary_$(OBJDIR)_$(USER_PREFIX)
+MAKEOPTS	:= --quiet --no-print-directory
+
+run-%: build-%
+	$(V)$(SPIKE) $(UCOREIMG)
+
+run-nox-%: build-%
+	$(V)$(QEMU) -serial mon:stdio $(QEMUOPTS) -nographic
+
+# TEST is embedded in proc.o. A clock adjustment during grading can make
+# even a freshly compiled object look older than the preceding test image.
+build-%:
+	$(V)$(RM) $(OBJDIR)/kern/process/proc.o $(kernel) $(UCOREIMG)
+	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size"
+
+.PHONY: grade touch cow-test
+cow-test:
+	$(V)python3 tools/cow/run.py
+
 
 GRADE_GDB_IN	:= .gdb.in
 GRADE_QEMU_OUT	:= .qemu.out
 HANDIN			:= proj$(PROJ)-handin.tar.gz
 
-TOUCH_FILES		:= kern/trap/trap.c
+TOUCH_FILES		:= kern/process/proc.c
 
 MAKEOPTS		:= --quiet --no-print-directory
 
-GRADE_TMP		:= /tmp/lab4_grade
+GRADE_TMP	:= /tmp/lab5_grade
 
 grade:
 	$(V)$(MAKE) $(MAKEOPTS) clean
