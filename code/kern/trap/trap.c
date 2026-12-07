@@ -176,6 +176,7 @@ void exception_handler(struct trapframe *tf)
                 ? "Breakpoint" : "Illegal instruction";
             cprintf("%s at %p\n", kind, (void *)tf->epc);
             uint16_t instruction = *(const uint16_t *)tf->epc;
+            //先检查最低两位，知道当前指令占多少字节，再让返回地址加上对应长度。
             tf->epc += (instruction & 3) == 3 ? 4 : 2;
             return;
         }
@@ -183,6 +184,8 @@ void exception_handler(struct trapframe *tf)
     }
 
     print_trapframe(tf);
+    //如果异常来自用户态，并且存在当前进程，
+    //就调用 do_exit() 结束当前进程。-E_KILLED 是传给退出函数的错误码。
     if (!trap_in_kernel(tf) && current != NULL)
     {
         do_exit(-E_KILLED);
