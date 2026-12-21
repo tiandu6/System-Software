@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <console.h>
 #include <vmm.h>
+#include <swap.h>
 #include <kdebug.h>
 #include <unistd.h>
 #include <syscall.h>
@@ -15,12 +16,12 @@
 #include <sched.h>
 #include <sync.h>
 #include <sbi.h>
+#include <proc.h>
 
-#define TICK_NUM 100
+#define TICK_NUM 2
 
-static void print_ticks()
-{
-    cprintf("%d ticks\n", TICK_NUM);
+static void print_ticks() {
+    cprintf("%d ticks\n",TICK_NUM);
 #ifdef DEBUG_GRADE
     cprintf("End of Test.\n");
     panic("EOT: kernel seems ok.");
@@ -28,8 +29,8 @@ static void print_ticks()
 }
 
 /* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S */
-void idt_init(void)
-{
+void
+idt_init(void) {
     extern void __alltraps(void);
     /* Set sscratch register to 0, indicating to exception vector that we are
      * presently executing in the kernel */
@@ -41,15 +42,13 @@ void idt_init(void)
 }
 
 /* trap_in_kernel - test if trap happened in kernel */
-bool trap_in_kernel(struct trapframe *tf)
-{
+bool trap_in_kernel(struct trapframe *tf) {
     return (tf->status & SSTATUS_SPP) != 0;
 }
 
-void print_trapframe(struct trapframe *tf)
-{
+void
+print_trapframe(struct trapframe *tf) {
     cprintf("trapframe at %p\n", tf);
-    // cprintf("trapframe at 0x%x\n", tf);
     print_regs(&tf->gpr);
     cprintf("  status   0x%08x\n", tf->status);
     cprintf("  epc      0x%08x\n", tf->epc);
@@ -57,8 +56,7 @@ void print_trapframe(struct trapframe *tf)
     cprintf("  cause    0x%08x\n", tf->cause);
 }
 
-void print_regs(struct pushregs *gpr)
-{
+void print_regs(struct pushregs* gpr) {
     cprintf("  zero     0x%08x\n", gpr->zero);
     cprintf("  ra       0x%08x\n", gpr->ra);
     cprintf("  sp       0x%08x\n", gpr->sp);
@@ -93,121 +91,47 @@ void print_regs(struct pushregs *gpr)
     cprintf("  t6       0x%08x\n", gpr->t6);
 }
 
+static inline void print_pgfault(struct trapframe *tf) {
+    cprintf("page falut at 0x%08x: %c/%c\n", tf->tval,
+            trap_in_kernel(tf) ? 'K' : 'U',
+            tf->cause == CAUSE_STORE_PAGE_FAULT ? 'W' : 'R');
+}
+
+static int
+pgfault_handler(struct trapframe *tf) {
+    extern struct mm_struct *check_mm_struct;
+    if(check_mm_struct !=NULL) { //used for test check_swap
+            print_pgfault(tf);
+        }
+    struct mm_struct *mm;
+    if (check_mm_struct != NULL) {
+        assert(current == idleproc);
+        mm = check_mm_struct;
+    }
+    else {
+        if (current == NULL) {
+            print_trapframe(tf);
+            print_pgfault(tf);
+            panic("unhandled page fault.\n");
+        }
+        mm = current->mm;
+    }
+    return do_pgfault(mm, tf->cause, tf->tval);
+}
+
+static volatile int in_swap_tick_event = 0;
 extern struct mm_struct *check_mm_struct;
+//lab3：填写你在lab3中实现的代码
 
-//lab3 请补充你在lab3中的代码
-//lab3 function2 2511592 2513411
-void interrupt_handler(struct trapframe *tf) {
-    uintptr_t cause = tf->cause & ~((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1));
+void kernel_execve_ret(struct trapframe *tf,uintptr_t kstacktop);
 
-    switch (cause) {
-    case IRQ_S_TIMER:
-        clock_set_next_event();
-        ticks++;
-        if (current != NULL)
-        {
-            current->need_resched = 1;
-        }
-        if (ticks % TICK_NUM == 0) {
-            print_ticks();
-        }
-        break;
-    case IRQ_U_SOFT:
-        cprintf("User software interrupt\n");
-        break;
-    case IRQ_S_SOFT:
-        cprintf("Supervisor software interrupt\n");
-        break;
-    case IRQ_H_SOFT:
-        cprintf("Hypervisor software interrupt\n");
-        break;
-    case IRQ_M_SOFT:
-        cprintf("Machine software interrupt\n");
-        break;
-    case IRQ_U_TIMER:
-        cprintf("User timer interrupt\n");
-        break;
-    case IRQ_H_TIMER:
-        cprintf("Hypervisor timer interrupt\n");
-        break;
-    case IRQ_M_TIMER:
-        cprintf("Machine timer interrupt\n");
-        break;
-    case IRQ_U_EXT:
-        cprintf("User external interrupt\n");
-        break;
-    case IRQ_S_EXT:
-        cprintf("Supervisor external interrupt\n");
-        break;
-    case IRQ_H_EXT:
-        cprintf("Hypervisor external interrupt\n");
-        break;
-    case IRQ_M_EXT:
-        cprintf("Machine external interrupt\n");
-        break;
-    case IRQ_COP:
-        cprintf("Coprocessor interrupt\n");
-        break;
-    case IRQ_HOST:
-        cprintf("Host interrupt\n");
-        break;
-    default:
-        cprintf("Unknown interrupt: cause %lu\n", (unsigned long)cause);
-        print_trapframe(tf);
-        break;
-    }
-}
+// LAB5:填写你在lab5中实现的代码
 
-
-//lab5 function1 2511107 update exception_handler
-void exception_handler(struct trapframe *tf)
-{
-    switch (tf->cause)
-    {
-    case CAUSE_STORE_PAGE_FAULT:
-        if (!trap_in_kernel(tf) && current != NULL &&
-            cow_store_fault(current->mm, tf->tval) == 0)
-            return;
-        break;
-    case CAUSE_USER_ECALL:
-        tf->epc += 4;
-        syscall();
-        return;
-    case CAUSE_ILLEGAL_INSTRUCTION:
-    case CAUSE_BREAKPOINT:
-        if (trap_in_kernel(tf))
-        {
-            const char *kind = tf->cause == CAUSE_BREAKPOINT
-                ? "Breakpoint" : "Illegal instruction";
-            cprintf("%s at %p\n", kind, (void *)tf->epc);
-            uint16_t instruction = *(const uint16_t *)tf->epc;
-            //先检查最低两位，知道当前指令占多少字节，再让返回地址加上对应长度。
-            tf->epc += (instruction & 3) == 3 ? 4 : 2;
-            return;
-        }
-        break;
-    }
-
-    print_trapframe(tf);
-    //如果异常来自用户态，并且存在当前进程，
-    //就调用 do_exit() 结束当前进程。-E_KILLED 是传给退出函数的错误码。
-    if (!trap_in_kernel(tf) && current != NULL)
-    {
-        do_exit(-E_KILLED);
-    }
-    panic("unhandled trap");
-}
-
-
-static inline void trap_dispatch(struct trapframe *tf)
-{
-    if ((intptr_t)tf->cause < 0)
-    {
+static inline void trap_dispatch(struct trapframe* tf) {
+    if ((intptr_t)tf->cause < 0) {
         // interrupts
         interrupt_handler(tf);
-    }
-    else
-    {
+    } else {
         // exceptions
         exception_handler(tf);
     }
@@ -218,16 +142,12 @@ static inline void trap_dispatch(struct trapframe *tf)
  * the code in kern/trap/trapentry.S restores the old CPU state saved in the
  * trapframe and then uses the iret instruction to return from the exception.
  * */
-void trap(struct trapframe *tf)
-{
+void
+trap(struct trapframe *tf) {
     // dispatch based on what type of trap occurred
-    //    cputs("some trap");
-    if (current == NULL)
-    {
+    if (current == NULL) {
         trap_dispatch(tf);
-    }
-    else
-    {
+    } else {
         struct trapframe *otf = current->tf;
         current->tf = tf;
 
@@ -236,14 +156,11 @@ void trap(struct trapframe *tf)
         trap_dispatch(tf);
 
         current->tf = otf;
-        if (!in_kernel)
-        {
-            if (current->flags & PF_EXITING)
-            {
+        if (!in_kernel) {
+            if (current->flags & PF_EXITING) {
                 do_exit(-E_KILLED);
             }
-            if (current->need_resched)
-            {
+            if (current->need_resched) {
                 schedule();
             }
         }

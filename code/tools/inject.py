@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Inject Lab5 grading tests into a temporary student-tree copy.
+"""Inject Lab9 grading tests into a temporary student-tree copy.
 
-Tests are intentionally inserted only at function boundaries:
-  * proc_init: function tail
-  * init_main: function entry
+Tests are inserted after specific statements in kern_init:
+  * After fs_init(): inject clock, mmap, and munmap tests
 
-The injector does not depend on implementation-specific statements such as
-"ret = 0", comments, labels, or a particular final call in a function.
+The injector operates only on the temporary grading copy; the student's
+original sources are never modified.
 """
 
 import os
@@ -16,7 +15,7 @@ import sys
 
 
 def die(message):
-    print("[lab5 inject] ERROR: " + message)
+    print("[lab9 inject] ERROR: " + message)
     raise SystemExit(1)
 
 
@@ -106,6 +105,7 @@ def find_function(text, name):
     die("Function is missing its matching closing brace: " + name)
 
 
+
 def insert_include(path, header, anchor):
     text = read_text(path)
     pattern = re.compile(
@@ -121,49 +121,108 @@ def insert_include(path, header, anchor):
     write_text(path, text[:match.start()] + replacement + text[match.end():])
 
 
-def indent_code(code):
-    return "\n" + "\n".join("    " + line for line in code.splitlines()) + "\n"
-
-
-def insert_at_function_start(path, name, code):
+def insert_after_statement(path, function_name, statement_pattern, code, occurrence=-1):
+    """Insert code after a specific statement within a function body.
+    
+    Args:
+        path: File path
+        function_name: Name of the function containing the statement
+        statement_pattern: The statement to search for (e.g., "idt_init();")
+        code: Code to insert (without trailing semicolon or newline)
+        occurrence: Which occurrence to use (0-based, -1 for last, default -1)
+    """
     text = read_text(path)
-    _, body_start, _ = find_function(text, name)
-    insertion = indent_code(code)
-    write_text(path, text[:body_start + 1] + insertion + text[body_start + 1:])
-
-
-def insert_at_function_end(path, name, code):
-    text = read_text(path)
-    _, _, body_end = find_function(text, name)
-    insertion = indent_code(code)
-    write_text(path, text[:body_end - 1] + insertion + text[body_end - 1:])
+    _, body_start, body_end = find_function(text, function_name)
+    
+    # Search for the statement within the function body
+    function_body = text[body_start:body_end]
+    
+    # Find all occurrences of the statement
+    # Use a pattern that matches the statement possibly followed by a comment
+    pattern = re.escape(statement_pattern) + r"(?:[ \t]*//[^\n]*)?"
+    matches = list(re.finditer(pattern, function_body))
+    
+    if len(matches) == 0:
+        die("Statement '{}' not found in {}()".format(statement_pattern, function_name))
+    
+    if occurrence == -1:
+        occurrence = len(matches) - 1
+    
+    if occurrence >= len(matches):
+        die("Occurrence {} of '{}' not found in {}() (only {} occurrences)".format(
+            occurrence, statement_pattern, function_name, len(matches)))
+    
+    match = matches[occurrence]
+    statement_end_in_body = match.end()
+    
+    # Find the end of the line
+    end_of_line = function_body.find("\n", statement_end_in_body)
+    if end_of_line == -1:
+        end_of_line = len(function_body)
+    
+    # Calculate position in full text
+    insert_pos = body_start + end_of_line + 1
+    
+    # Get the indentation of the statement line
+    line_start = function_body.rfind("\n", 0, match.start())
+    if line_start == -1:
+        line_start = 0
+    else:
+        line_start += 1
+    
+    indent = ""
+    for ch in function_body[line_start:match.start()]:
+        if ch in " \t":
+            indent += ch
+        else:
+            break
+    
+    # Insert the code with proper indentation
+    insertion = indent + code + ";\n"
+    write_text(path, text[:insert_pos] + insertion + text[insert_pos:])
 
 
 makefile = os.path.join(root, "Makefile")
-make = read_text(makefile)
-if "kern/test" in make or "test_lab5.h" in make:
-    die("The skeleton already contains test hooks; duplicate injection is not allowed")
-if "--wrap=" in make:
-    die("Detected leftover --wrap configuration; the grading skeleton must use direct injection")
-
+init_c = os.path.join(root, "kern", "init", "init.c")
 testdir = os.path.join(root, "kern", "test")
-os.makedirs(testdir, exist_ok=True)
-for name in ("test_lab5.c", "test_lab5.h"):
-    shutil.copyfile(os.path.join(tools, name), os.path.join(testdir, name))
 
+# Pre-condition: verify the skeleton is clean
+make_text = read_text(makefile)
+init_text = read_text(init_c)
+for marker in ("test_lab9.h", "test_lab9_clock", "test_lab9_mmap", "test_lab9_munmap"):
+    if marker in make_text or marker in init_text:
+        die("The skeleton already contains injected Lab 9 test markers")
+if os.path.exists(testdir):
+    die("The skeleton already contains kern/test; it must be clean")
+
+# Copy test sources into kern/test/
+os.makedirs(testdir)
+for filename in ("test_lab9.c", "test_lab9.h"):
+    src = os.path.join(tools, filename)
+    if not os.path.exists(src):
+        die("tools/{} not found".format(filename))
+    shutil.copyfile(src, os.path.join(testdir, filename))
+
+# Add kern/test to Makefile
 for variable in ("KINCLUDE", "KSRCDIR"):
     match = re.search(
-        r"(?m)^" + variable + r"[ \t]*\+=.*(?:\n[ \t]+[^\n]*)*",
-        make,
+        r"(?m)^" + variable + r"[ \t]+\+=.*(?:\n[ \t]+[^\n]*)*",
+        make_text,
     )
     if match is None:
         die("Makefile variable not found: " + variable)
-    make = make[:match.end()] + "\n" + variable + "\t+= kern/test" + make[match.end():]
-write_text(makefile, make)
+    make_text = make_text[:match.end()] + "\n" + variable + "\t+= kern/test" + make_text[match.end():]
+write_text(makefile, make_text)
 
-proc = os.path.join(root, "kern", "process", "proc.c")
-insert_include(proc, "test_lab5.h", "proc.h")
-insert_at_function_end(proc, "proc_init", "test_lab5_process_create();")
-insert_at_function_start(proc, "init_main", "test_lab5_syscall();\ntest_lab5_process_control();")
+# Add #include <test_lab9.h> to init.c
+insert_include(init_c, "test_lab9.h", "fs.h")
 
-print("lab5 injection complete")
+# Inject tests after fs_init()
+insert_after_statement(
+    init_c,
+    "kern_init",
+    "fs_init();",
+    "test_lab9_clock();\ntest_lab9_mmap();\ntest_lab9_munmap()"
+)
+
+print("lab9 injection complete")

@@ -1,7 +1,7 @@
 #!/bin/sh
 
 verbose=false
-if [ "x$1" = "x-v" ]; then
+if [ 'x$1' = 'x-v' ]; then
     verbose=true
     out=/dev/stdout
     err=/dev/stderr
@@ -10,42 +10,44 @@ else
     err=/dev/null
 fi
 
-## make & makeopts
 if gmake --version > /dev/null 2>&1; then
-    make=gmake;
+    make=gmake
 else
-    make=make;
+    make=make
 fi
 
-makeopts="--quiet --no-print-directory -j"
+makeopts='--quiet --no-print-directory -j'
 
 make_print() {
     echo `$make $makeopts print-$1`
 }
-$make $makeopts || exit 1
 
-## command tools
 awk='awk'
 bc='bc'
 date='date'
 grep='grep'
-rm='rm -f'
 sed='sed'
 
-qemu="$(make_print qemu)"
-qemu_out="$(make_print GRADE_QEMU_OUT)"
+sym_table='obj/kernel.sym'
+gdb=$(make_print GDB)
+gdbport='1234'
+gdb_in=$(make_print GRADE_GDB_IN)
+qemu=$(make_print qemu)
+qemu_out=$(make_print GRADE_QEMU_OUT)
 
-## default variables
-default_timeout=90
-default_pts=5
+if $qemu -nographic -help | grep -q '^-gdb'; then
+    qemugdb=-gdb\ tcp::$gdbport
+else
+    qemugdb=-s\ -p\ $gdbport
+fi
 
-pts=5
+default_timeout=30
+pts=0
 part=0
 part_pos=0
 total=0
 total_pos=0
 
-## default functions
 update_score() {
     total=`expr $total + $part`
     total_pos=`expr $total_pos + $part_pos`
@@ -57,15 +59,9 @@ get_time() {
     echo `$date +%s.%N 2> /dev/null`
 }
 
-show_part() {
-    echo "Part $1 Score: $part/$part_pos"
-    echo
-    update_score
-}
-
 show_final() {
     update_score
-    echo "Total Score: $total/$total_pos"
+    printf 'Total Score: %s/%s\n' $total $total_pos
     if [ $total -lt $total_pos ]; then
         exit 1
     fi
@@ -73,87 +69,89 @@ show_final() {
 
 show_time() {
     t1=$(get_time)
-    time=`echo "scale=1; ($t1-$t0)/1" | $sed 's/.N/.0/g' | $bc 2> /dev/null`
-    echo "(${time}s)"
+    time=`echo scale=1\;\ \($t1-$t0\)/1 | $sed 's/.N/.0/g' | $bc 2> /dev/null`
+    printf '(%ss)\n' $time
 }
 
 show_build_tag() {
-    echo "$1:" | $awk '{printf "%-24s ", $0}'
+    printf '%-24s ' $1:
 }
 
 show_check_tag() {
-    echo "$1:" | $awk '{printf "  -%-40s  ", $0}'
+    printf '  -%-40s  ' $1:
 }
 
 show_msg() {
-    echo $1
+    printf '%s\n' $1
     shift
     if [ $# -gt 0 ]; then
-        echo -e "$@" | awk '{printf "   %s\n", $0}'
+        printf '   %s\n' $@
         echo
     fi
 }
 
 pass() {
-    show_msg OK "$@"
+    show_msg OK $@
     part=`expr $part + $pts`
     part_pos=`expr $part_pos + $pts`
 }
 
 fail() {
-    show_msg WRONG "$@"
+    show_msg WRONG $@
     part_pos=`expr $part_pos + $pts`
 }
 
 run_qemu() {
+    qemuextra=
+    if [ -n "$brkfun" ]; then
+        qemuextra=-S\ $qemugdb
+    fi
+
+    if [ -z $timeout ] || [ $timeout -le 0 ]; then
+        timeout=$default_timeout
+    fi
+
     t0=$(get_time)
-    : > "$qemu_out" || exit 1
-    # This kernel shuts QEMU down through SBI after the test exits.
-    timeout -k 2 "$default_timeout" "$qemu" -machine virt -nographic -bios default \
-        -device "loader,file=$osimg,addr=0x80200000" -serial "file:$qemu_out" \
-        -monitor none -no-reboot || {
-        echo "QEMU failed for $tag (status $?)" >&2
-        exit 1
-    }
+    (
+        ulimit -t $timeout
+        exec $qemu -nographic $qemuopts -serial file:$qemu_out \
+            -monitor null -no-reboot $qemuextra
+    ) > $out 2> $err &
+    pid=$!
+
+    sleep 1
+
+    if [ -n "$brkfun" ]; then
+        brkaddr=`$grep ' '$brkfun\$ $sym_table | $sed -e's/ .*$//g'`
+        brkaddr_phys=`echo $brkaddr | sed 's/^c0/00/g'`
+        (
+            echo target\ remote\ localhost:$gdbport
+            echo break\ *0x$brkaddr
+            if [ $brkaddr != $brkaddr_phys ]; then
+                echo break\ *0x$brkaddr_phys
+            fi
+            echo continue
+        ) > $gdb_in
+
+        $gdb -batch -nx -x $gdb_in > /dev/null 2>&1
+        kill $pid > /dev/null 2>&1
+    else
+        sleep 5
+        kill $pid > /dev/null 2>&1
+        wait $pid > /dev/null 2>&1
+    fi
 }
 
 build_run() {
-    show_build_tag "$1"
+    show_build_tag $1
     shift
-
-    if $verbose; then
-        echo "$make $@ ..."
-    fi
     $make $makeopts $@ 'DEFS+=-DDEBUG_GRADE' > $out 2> $err
-
     if [ $? -ne 0 ]; then
-        echo $make $@ failed
+        printf '%s %s failed\n' $make $@
         exit 1
     fi
-
     run_qemu
-
     show_time
-
-    cp $qemu_out .`echo $tag | tr '[:upper:]' '[:lower:]' | sed 's/ /_/g'`.log
-}
-
-check_result() {
-    show_check_tag "$1"
-    shift
-
-    if [ ! -s $qemu_out ]; then
-        sleep 4
-    fi
-
-    if [ ! -s $qemu_out ]; then
-        fail > /dev/null
-        echo 'no $qemu_out'
-    else
-        check=$1
-        shift
-        $check "$@"
-    fi
 }
 
 check_regexps() {
@@ -162,231 +160,113 @@ check_regexps() {
     reg=0
     error=
     for i do
-        if [ "x$i" = "x!" ]; then
+        if [ $i = '!' ]; then
             not=1
-        elif [ "x$i" = "x-" ]; then
+        elif [ $i = '-' ]; then
             reg=1
         else
             if [ $reg -ne 0 ]; then
-                $grep '-E' "^$i\$" $qemu_out > /dev/null
+                echo $i | $grep -E -f - $qemu_out > /dev/null
             else
-                $grep '-F' "$i" $qemu_out > /dev/null
+                echo $i | $grep -F -f - $qemu_out > /dev/null
             fi
             found=$(($? == 0))
             if [ $found -eq $not ]; then
                 if [ $found -eq 0 ]; then
-                    msg="!! error: missing '$i'"
+                    msg=missing\ $i
                 else
-                    msg="!! error: got unexpected line '$i'"
+                    msg=unexpected\ $i
                 fi
                 okay=no
-                if [ -z "$error" ]; then
-                    error="$msg"
-                else
-                    error="$error\n$msg"
-                fi
+                error=$msg
             fi
             not=0
             reg=0
         fi
     done
-    if [ "$okay" = "yes" ]; then
+    if [ $okay = yes ]; then
         pass
     else
-        fail "$error"
+        fail $error
         if $verbose; then
             exit 1
         fi
     fi
 }
 
-run_test() {
-    tag=
-    prog=
-    check=check_regexps
-    while true; do
-        select=
-        case $1 in
-            -tag|-prog)
-                select=`expr substr $1 2 ${#1}`
-                eval $select='$2'
-                ;;
-        esac
-        if [ -z "$select" ]; then
-            break
-        fi
-        shift
-        shift
-    done
-    defs=
-    while expr "x$1" : "x-D.*" > /dev/null; do
-        defs="DEFS+='$1' $defs"
-        shift
-    done
-    if [ "x$1" = "x-check" ]; then
-        check=$2
-        shift
-        shift
-    fi
-
-    if [ -z "$prog" ]; then
-        $make $makeopts touch > /dev/null 2>&1
-        args="$defs"
-    else
-        if [ -z "$tag" ]; then
-            tag="$prog"
-        fi
-        args="build-$prog $defs"
-    fi
-
-    build_run "$tag" "$args"
-
-    check_result 'check result' "$check" "$@"
-}
-
-quick_run() {
-    tag="$1"
+check_result() {
+    show_check_tag $1
     shift
-    defs=
-    while expr "x$1" : "x-D.*" > /dev/null; do
-        defs="DEFS+='$1' $defs"
+    if [ ! -s $qemu_out ]; then
+        sleep 4
+    fi
+    if [ ! -s $qemu_out ]; then
+        fail > /dev/null
+        echo no\ qemu\ output
+    else
+        check=$1
         shift
-    done
-
-    $make $makeopts touch > /dev/null 2>&1
-    build_run "$tag" "$defs"
+        $check $@
+    fi
 }
 
 quick_check() {
-    tag="$1"
+    tag=$1
     shift
-    check_result "$tag" check_regexps "$@"
+    check_result $tag check_regexps $@
 }
 
-## kernel image
 osimg=$(make_print ucoreimg)
+swapimg=$(make_print swapimg)
+qemuopts='-machine virt -nographic -bios default -device loader,file=bin/ucore.img,addr=0x80200000'
+brkfun=
 
-default_check() {
-    pts=7
-    check_regexps "$@"
+$make $makeopts touch > /dev/null 2>&1
+build_run 'Lab 9'
 
-    pts=3
-    quick_check 'check output'                                  \
-    '[Test Process Create] PASS'                               \
-    '[Test Syscall] PASS'                                      \
-    '[Test Process Control] PASS'                              \
-    'memory management: default_pmm_manager'                    \
-    'check_alloc_page() succeeded!'                             \
-    'check_pgdir() succeeded!'                                  \
-    'check_boot_pgdir() succeeded!'                             \
-    'check_vma_struct() succeeded!'                             \
-    'check_vmm() succeeded.'                                     \
-    '++ setup timer interrupts'
-}
+printf 'check Clock replacement: '
+if $grep -F -f - $qemu_out <<'LAB9_CLOCK_PATTERN'
+[Test 1] Clock Page Replacement: PASS (40/40)
+LAB9_CLOCK_PATTERN
+then
+    part=40
+    part_pos=40
+    printf 'OK\n'
+else
+    part=0
+    part_pos=40
+    printf 'WRONG\n'
+fi
+update_score
 
-## check now!!
+printf 'check VMA mmap: '
+if $grep -F -f - $qemu_out <<'LAB9_MMAP_PATTERN'
+[Test 2] VMA mmap: PASS (30/30)
+LAB9_MMAP_PATTERN
+then
+    part=30
+    part_pos=30
+    printf 'OK\n'
+else
+    part=0
+    part_pos=30
+    printf 'WRONG\n'
+fi
+update_score
 
-run_test -prog 'badsegment' -check default_check                \
-        'kernel_execve: pid = 2, name = "badsegment".'          \
-        'init check memory pass.'
-
-run_test -prog 'divzero' -check default_check                   \
-        'kernel_execve: pid = 2, name = "divzero".'             \
-        'value is -1.'                                          \
-        'init check memory pass.'
-
-run_test -prog 'softint' -check default_check                   \
-        'kernel_execve: pid = 2, name = "softint".'             \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'
-
-pts=10
-
-run_test -prog 'faultread'  -check default_check                \
-        'kernel_execve: pid = 2, name = "faultread".'           \
-    ! - 'user panic at .*'
-
-run_test -prog 'faultreadkernel' -check default_check           \
-        'kernel_execve: pid = 2, name = "faultreadkernel".'     \
-    ! - 'user panic at .*'
-
-run_test -prog 'hello' -check default_check                     \
-        'kernel_execve: pid = 2, name = "hello".'               \
-        'Hello world!!.'                                        \
-        'I am process 2.'                                       \
-        'hello pass.'
-
-run_test -prog 'testbss' -check default_check                   \
-        'kernel_execve: pid = 2, name = "testbss".'             \
-        'Making sure bss works right...'                        \
-        'Yes, good.  Now doing a wild write off the end...'     \
-        'testbss may pass.'                                     \
-    ! - 'user panic at .*'
-
-run_test -prog 'pgdir' -check default_check                     \
-        'kernel_execve: pid = 2, name = "pgdir".'               \
-        'I am 2, print pgdir.'                                  \
-        'init check memory pass.'
-
-run_test -prog 'yield' -check default_check                     \
-        'kernel_execve: pid = 2, name = "yield".'               \
-        'Hello, I am process 2.'                                \
-        'Back in process 2, iteration 0.'                       \
-        'Back in process 2, iteration 1.'                       \
-        'Back in process 2, iteration 2.'                       \
-        'Back in process 2, iteration 3.'                       \
-        'Back in process 2, iteration 4.'                       \
-        'All done in process 2.'                                \
-        'yield pass.'
-
-run_test -prog 'badarg' -check default_check                    \
-        'kernel_execve: pid = 2, name = "badarg".'              \
-        'fork ok.'                                              \
-        'badarg pass.'                                          \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'user panic at .*'
-
-pts=10
-
-run_test -prog 'exit'  -check default_check                     \
-        'kernel_execve: pid = 2, name = "exit".'                \
-        'I am the parent. Forking the child...'                 \
-        'I am the parent, waiting now..'                        \
-        'I am the child.'                                       \
-      - 'waitpid.*ok.*'                                         \
-        'exit pass.'                                            \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'user panic at .*'
-
-run_test -prog 'spin'  -check default_check                     \
-        'kernel_execve: pid = 2, name = "spin".'                \
-        'I am the parent. Forking the child...'                 \
-        'I am the parent. Running the child...'                 \
-        'I am the child. spinning ...'                          \
-        'I am the parent.  Killing the child...'                \
-        'kill returns 0'                                        \
-        'wait returns 0'                                        \
-        'spin may pass.'                                        \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'user panic at .*'
-
-pts=15
-
-run_test -prog 'forktest'   -check default_check                \
-        'kernel_execve: pid = 2, name = "forktest".'            \
-        'I am child 31'                                         \
-        'I am child 19'                                         \
-        'I am child 13'                                         \
-        'I am child 0'                                          \
-        'forktest pass.'                                        \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'fork claimed to work [0-9]+ times!'                    \
-    ! - 'wait stopped early'                                    \
-    ! - 'wait got too many'                                     \
-    ! - 'user panic at .*'
+printf 'check VMA munmap: '
+if $grep -F -f - $qemu_out <<'LAB9_MUNMAP_PATTERN'
+[Test 3] VMA munmap: PASS (30/30)
+LAB9_MUNMAP_PATTERN
+then
+    part=30
+    part_pos=30
+    printf 'OK\n'
+else
+    part=0
+    part_pos=30
+    printf 'WRONG\n'
+fi
+update_score
 
 show_final
