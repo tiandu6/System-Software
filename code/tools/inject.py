@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Inject Lab5 grading tests into a temporary student-tree copy.
+"""Inject Lab7 grading tests into a temporary student-tree copy.
 
-Tests are intentionally inserted only at function boundaries:
-  * proc_init: function tail
-  * init_main: function entry
+Tests are inserted at function boundaries:
+  * check_sync: function entry
 
-The injector does not depend on implementation-specific statements such as
-"ret = 0", comments, labels, or a particular final call in a function.
+The injector operates only on the temporary grading copy; the student's
+original sources are never modified.
 """
 
 import os
@@ -16,7 +15,7 @@ import sys
 
 
 def die(message):
-    print("[lab5 inject] ERROR: " + message)
+    print("[lab7 inject] ERROR: " + message)
     raise SystemExit(1)
 
 
@@ -132,38 +131,47 @@ def insert_at_function_start(path, name, code):
     write_text(path, text[:body_start + 1] + insertion + text[body_start + 1:])
 
 
-def insert_at_function_end(path, name, code):
-    text = read_text(path)
-    _, _, body_end = find_function(text, name)
-    insertion = indent_code(code)
-    write_text(path, text[:body_end - 1] + insertion + text[body_end - 1:])
-
-
 makefile = os.path.join(root, "Makefile")
-make = read_text(makefile)
-if "kern/test" in make or "test_lab5.h" in make:
-    die("The skeleton already contains test hooks; duplicate injection is not allowed")
-if "--wrap=" in make:
-    die("Detected leftover --wrap configuration; the grading skeleton must use direct injection")
-
+check_sync_c = os.path.join(root, "kern", "sync", "check_sync.c")
 testdir = os.path.join(root, "kern", "test")
-os.makedirs(testdir, exist_ok=True)
-for name in ("test_lab5.c", "test_lab5.h"):
-    shutil.copyfile(os.path.join(tools, name), os.path.join(testdir, name))
 
+# Pre-condition: verify the skeleton is clean
+make_text = read_text(makefile)
+check_text = read_text(check_sync_c)
+for marker in ("test_lab7.h", "test_lab7_condvar", "test_lab7_philosopher"):
+    if marker in make_text or marker in check_text:
+        die("The skeleton already contains injected Lab 7 test markers")
+if os.path.exists(testdir):
+    die("The skeleton already contains kern/test; it must be clean")
+
+# Copy test sources into kern/test/
+os.makedirs(testdir)
+for filename in ("test_lab7.c", "test_lab7.h"):
+    src = os.path.join(tools, filename)
+    if not os.path.exists(src):
+        die("tools/{} not found".format(filename))
+    shutil.copyfile(src, os.path.join(testdir, filename))
+
+# Add kern/test to Makefile
 for variable in ("KINCLUDE", "KSRCDIR"):
     match = re.search(
-        r"(?m)^" + variable + r"[ \t]*\+=.*(?:\n[ \t]+[^\n]*)*",
-        make,
+        r"(?m)^" + variable + r"[ \t]+\+=.*(?:\n[ \t]+[^\n]*)*",
+        make_text,
     )
     if match is None:
         die("Makefile variable not found: " + variable)
-    make = make[:match.end()] + "\n" + variable + "\t+= kern/test" + make[match.end():]
-write_text(makefile, make)
+    make_text = make_text[:match.end()] + "\n" + variable + "\t+= kern/test" + make_text[match.end():]
+write_text(makefile, make_text)
 
-proc = os.path.join(root, "kern", "process", "proc.c")
-insert_include(proc, "test_lab5.h", "proc.h")
-insert_at_function_end(proc, "proc_init", "test_lab5_process_create();")
-insert_at_function_start(proc, "init_main", "test_lab5_syscall();\ntest_lab5_process_control();")
+# Add #include <test_lab7.h> to check_sync.c
+insert_include(check_sync_c, "test_lab7.h", "assert.h")
 
-print("lab5 injection complete")
+# Inject tests at the start of check_sync()
+insert_at_function_start(
+    check_sync_c,
+    "check_sync",
+    "test_lab7_condvar();\n"
+    "test_lab7_philosopher(phi_test_condvar, phi_take_forks_condvar, phi_put_forks_condvar);"
+)
+
+print("lab7 injection complete")
