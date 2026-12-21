@@ -53,7 +53,7 @@ mm_create(void)
         mm->sm_priv = NULL;
 
         set_mm_count(mm, 0);
-        lock_init(&(mm->mm_lock));
+        sem_init(&(mm->mm_sem), 1);
     }
     return mm;
 }
@@ -202,24 +202,7 @@ out:
     return ret;
 }
 
-int dup_mmap(struct mm_struct *to, struct mm_struct *from)
-{
-    list_entry_t *head = &from->mmap_list;
-    for (list_entry_t *le = list_prev(head); le != head; le = list_prev(le))
-    {
-        struct vma_struct *src = le2vma(le, list_link);
-        struct vma_struct *dst = vma_create(src->vm_start, src->vm_end, src->vm_flags);
-        if (dst == NULL)
-            return -E_NO_MEM;
-        insert_vma_struct(to, dst);
-        int ret = copy_range(to->pgdir, from->pgdir, dst, 0);
-        if (ret != 0)
-            return ret;
-    }
-    return 0;
-}
-
-
+// LAB5:填写你在lab5中实现的代码
 
 void exit_mmap(struct mm_struct *mm)
 {
@@ -248,83 +231,14 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
     return 1;
 }
 
-// mm_lock is held; all user pages in this lab are resident anonymous pages.
-static int prepare_user_write(struct mm_struct *mm, uintptr_t addr, bool fault)
-{
-    if (!user_mem_check(mm, addr, 1, 1))
-        return -E_INVAL;
-    uintptr_t va = ROUNDDOWN(addr, PGSIZE);
-    pte_t *pte = get_pte(mm->pgdir, va, 0);
-    const pte_t required = PTE_V | PTE_U | PTE_R;
-    if (pte == NULL || (*pte & required) != required)
-        return -E_INVAL;
-    if (*pte & PTE_W)
-        return (!fault && !(*pte & PTE_COW)) ? 0 : -E_INVAL;
-    if (!(*pte & PTE_COW))
-        return -E_INVAL;
-
-    struct Page *old = pte2page(*pte);
-    uint32_t flags = ((*pte & PTE_FLAGS_MASK) | PTE_W) & ~PTE_COW;
-    assert(page_ref(old) > 0);
-    if (page_ref(old) == 1)
-    {
-        *pte = pte_create(page2ppn(old), flags);
-        tlb_invalidate(mm->pgdir, va);
-        return 0;
-    }
-
-    struct Page *page = alloc_page();
-    if (page == NULL)
-        return -E_NO_MEM;
-    memcpy(page2kva(page), page2kva(old), PGSIZE);
-    int ret = page_insert(mm->pgdir, page, va, flags);
-    if (ret != 0)
-        free_page(page);
-    return ret;
-}
-
-int cow_store_fault(struct mm_struct *mm, uintptr_t addr)
-{
-    if (mm == NULL)
-        return -E_INVAL;
-    lock_mm(mm);
-    int ret = prepare_user_write(mm, addr, 1);
-    unlock_mm(mm);
-    return ret;
-}
-
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    if (len == 0)
-        return 1;
-    uintptr_t addr = (uintptr_t)dst, end = addr + len;
-    lock_mm(mm);
-    bool ok = end > addr && user_mem_check(mm, addr, len, 1);
-    if (ok && mm == NULL)
-        memcpy(dst, src, len);
-    else if (ok)
+    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
     {
-        // Prepare every page before committing any bytes. Resolve the current
-        // leaf under the same lock even if the caller checked before sleeping.
-        for (uintptr_t va = addr; va < end; va = ROUNDDOWN(va, PGSIZE) + PGSIZE)
-            if (prepare_user_write(mm, va, 0) != 0)
-            {
-                ok = 0;
-                break;
-            }
-        while (ok && addr < end)
-        {
-            size_t offset = PGOFF(addr), count = PGSIZE - offset;
-            if (count > end - addr)
-                count = end - addr;
-            char *page = page2kva(get_page(mm->pgdir, addr, NULL));
-            memcpy(page + offset, src, count);
-            src = (const char *)src + count;
-            addr += count;
-        }
+        return 0;
     }
-    unlock_mm(mm);
-    return ok;
+    memcpy(dst, src, len);
+    return 1;
 }
 
 // vmm_init - initialize virtual memory management
@@ -444,4 +358,33 @@ bool user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write
         return 1;
     }
     return KERN_ACCESS(addr, addr + len);
+}
+bool copy_string(struct mm_struct *mm, char *dst, const char *src,
+                 size_t maxn)
+{
+    size_t alen,
+        part = ROUNDDOWN((uintptr_t)src + PGSIZE, PGSIZE) - (uintptr_t)src;
+    while (1)
+    {
+        if (part > maxn)
+        {
+            part = maxn;
+        }
+        if (!user_mem_check(mm, (uintptr_t)src, part, 0))
+        {
+            return 0;
+        }
+        if ((alen = strnlen(src, part)) < part)
+        {
+            memcpy(dst, src, alen + 1);
+            return 1;
+        }
+        if (part == maxn)
+        {
+            return 0;
+        }
+        memcpy(dst, src, part);
+        dst += part, src += part, maxn -= part;
+        part = PGSIZE;
+    }
 }

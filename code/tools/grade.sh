@@ -22,7 +22,8 @@ makeopts="--quiet --no-print-directory -j"
 make_print() {
     echo `$make $makeopts print-$1`
 }
-$make $makeopts || exit 1
+
+echo `$make`
 
 ## command tools
 awk='awk'
@@ -32,35 +33,53 @@ grep='grep'
 rm='rm -f'
 sed='sed'
 
-qemu="$(make_print qemu)"
+## symbol table
+sym_table='obj/kernel.sym'
+
+## gdb & gdbopts
+gdb="$(make_print GDB)"
+gdbport="1234"
+gdb_in="$(make_print GRADE_GDB_IN)"
+
+## qemu
+qemu="$(make_print QEMU)"
+
 qemu_out="$(make_print GRADE_QEMU_OUT)"
 
-## default variables
-default_timeout=90
-default_pts=5
+if $qemu -nographic -help | grep -q '^-gdb'; then
+    qemugdb="-gdb tcp::$gdbport"
+else
+    qemugdb="-s -p $gdbport"
+fi
 
-pts=5
-part=0
-part_pos=0
+## score
+part=""
 total=0
 total_pos=0
 
-## default functions
+get_time() {
+    if [ "$date" = "date" ]; then
+        date +%s
+    else
+        echo 0
+    fi
+}
+
+show_part_score() {
+    if [ -z "$part" ]; then
+        score_msg=""
+    else
+        score_msg="[$part/$part_pos]"
+    fi
+    echo
+    update_score
+}
+
 update_score() {
     total=`expr $total + $part`
     total_pos=`expr $total_pos + $part_pos`
-    part=0
+    part=""
     part_pos=0
-}
-
-get_time() {
-    echo `$date +%s.%N 2> /dev/null`
-}
-
-show_part() {
-    echo "Part $1 Score: $part/$part_pos"
-    echo
-    update_score
 }
 
 show_final() {
@@ -105,40 +124,77 @@ fail() {
     part_pos=`expr $part_pos + $pts`
 }
 
+## run qemu and collect the serial output
+default_timeout=90
+gdb_timeout=60
+brkfun=readline
+
+# Bound every external command by wall-clock time. `ulimit -t` only limits CPU
+# time, and a kernel that spins in an exception handler or that waits for
+# console input burns almost no CPU, so it would never be stopped by that.
+if command -v timeout > /dev/null 2>&1; then
+    TMO="timeout"
+else
+    TMO=""
+fi
+
 run_qemu() {
+    # Run qemu with the serial output redirected to $qemu_out. When $brkfun is
+    # set, gdb continues until that kernel function is reached; the injected
+    # command script makes sh enter it, so the captured output holds everything
+    # the graded user programs printed.
+    #
+    # Both qemu and gdb are started in the background under a wall-clock
+    # timeout and then waited for. If the breakpoint never fires because the
+    # student kernel is broken, gdb would otherwise wait forever and grading
+    # would hang.
+    qemuextra=
+    if [ -n "$brkfun" ]; then
+        qemuextra="-S $qemugdb"
+    fi
+
+    # A stale output file from an earlier run would be mistaken for this run's
+    # output, so always start from an empty one.
+    $rm -f $qemu_out
+
     t0=$(get_time)
-    : > "$qemu_out" || exit 1
-    # This kernel shuts QEMU down through SBI after the test exits.
-    timeout -k 2 "$default_timeout" "$qemu" -machine virt -nographic -bios default \
-        -device "loader,file=$osimg,addr=0x80200000" -serial "file:$qemu_out" \
-        -monitor none -no-reboot || {
-        echo "QEMU failed for $tag (status $?)" >&2
-        exit 1
-    }
-}
 
-build_run() {
-    show_build_tag "$1"
-    shift
+    (
+        $TMO -s KILL $default_timeout \
+            $qemu -nographic $qemuopts -serial file:$qemu_out -monitor null -no-reboot $qemuextra
+    ) > $out 2> $err &
+    qpid=$!
 
-    if $verbose; then
-        echo "$make $@ ..."
+    # wait for QEMU to start and for gdb to attach
+    sleep 1
+
+    if [ -n "$brkfun" ]; then
+        brkaddr=`$grep " $brkfun\$" $sym_table | $sed -e's/ .*$//g'`
+        brkaddr_phys=`echo $brkaddr | sed "s/^c0/00/g"`
+        (
+            echo "target remote localhost:$gdbport"
+            echo "break *0x$brkaddr"
+            if [ "$brkaddr" != "$brkaddr_phys" ]; then
+                echo "break *0x$brkaddr_phys"
+            fi
+            echo "continue"
+        ) > $gdb_in
+
+        (
+            $TMO -s KILL $gdb_timeout $gdb -batch -nx -x $gdb_in
+        ) > $out 2> $err
+    else
+        # no breakpoint: let the kernel run for the whole budget
+        sleep $default_timeout
     fi
-    $make $makeopts $@ 'DEFS+=-DDEBUG_GRADE' > $out 2> $err
 
-    if [ $? -ne 0 ]; then
-        echo $make $@ failed
-        exit 1
-    fi
-
-    run_qemu
-
-    show_time
-
-    cp $qemu_out .`echo $tag | tr '[:upper:]' '[:lower:]' | sed 's/ /_/g'`.log
+    # make sure that QEMU is dead
+    kill $qpid > /dev/null 2>&1
+    wait $qpid > /dev/null 2>&1
 }
 
 check_result() {
+    # usage: check_result <tag> <check> <check args...>
     show_check_tag "$1"
     shift
 
@@ -200,64 +256,36 @@ check_regexps() {
     fi
 }
 
-run_test() {
-    tag=
-    prog=
-    check=check_regexps
-    while true; do
-        select=
-        case $1 in
-            -tag|-prog)
-                select=`expr substr $1 2 ${#1}`
-                eval $select='$2'
-                ;;
-        esac
-        if [ -z "$select" ]; then
-            break
+## check_no_faults - fail when the run produced any kernel fault message.
+## A clean run of every user program must not print one.
+check_no_faults() {
+    bad=no
+    first=
+    for pat in \
+        'Store/AMO page fault' \
+        'Load page fault' \
+        'Instruction page fault' \
+        'Illegal instruction' \
+        'Instruction address misaligned' \
+        'Load address misaligned' \
+        'assertion failed'
+    do
+        if $grep -F "$pat" $qemu_out > /dev/null; then
+            bad=yes
+            if [ -z "$first" ]; then
+                first="$pat"
+            fi
         fi
-        shift
-        shift
     done
-    defs=
-    while expr "x$1" : "x-D.*" > /dev/null; do
-        defs="DEFS+='$1' $defs"
-        shift
-    done
-    if [ "x$1" = "x-check" ]; then
-        check=$2
-        shift
-        shift
-    fi
-
-    if [ -z "$prog" ]; then
-        $make $makeopts touch > /dev/null 2>&1
-        args="$defs"
+    if [ "$bad" = "yes" ]; then
+        fail "kernel fault: $first"
     else
-        if [ -z "$tag" ]; then
-            tag="$prog"
-        fi
-        args="build-$prog $defs"
+        pass
     fi
-
-    build_run "$tag" "$args"
-
-    check_result 'check result' "$check" "$@"
-}
-
-quick_run() {
-    tag="$1"
-    shift
-    defs=
-    while expr "x$1" : "x-D.*" > /dev/null; do
-        defs="DEFS+='$1' $defs"
-        shift
-    done
-
-    $make $makeopts touch > /dev/null 2>&1
-    build_run "$tag" "$defs"
 }
 
 quick_check() {
+    # usage: quick_check <tag> checkargs ...
     tag="$1"
     shift
     check_result "$tag" check_regexps "$@"
@@ -265,128 +293,57 @@ quick_check() {
 
 ## kernel image
 osimg=$(make_print ucoreimg)
+swapimg=$(make_print swapimg)
 
-default_check() {
-    pts=7
-    check_regexps "$@"
+## set default qemu-options
+qemuopts="-machine virt -nographic -bios default -device loader,file=bin/ucore.img,addr=0x80200000"
 
-    pts=3
-    quick_check 'check output'                                  \
-    '[Test Process Create] PASS'                               \
-    '[Test Syscall] PASS'                                      \
-    '[Test Process Control] PASS'                              \
-    'memory management: default_pmm_manager'                    \
-    'check_alloc_page() succeeded!'                             \
-    'check_pgdir() succeeded!'                                  \
-    'check_boot_pgdir() succeeded!'                             \
-    'check_vma_struct() succeeded!'                             \
-    'check_vmm() succeeded.'                                     \
-    '++ setup timer interrupts'
-}
+## The injected files change contents without touching the target timestamps,
+## so drop the previous artifacts to force a full rebuild of the injected
+## program. `make clean` is not used here because it also removes disk0, which
+## is the SFS source directory holding the injected canary and command script.
+$rm -rf obj bin
+$make $makeopts > $out 2> $err
+
+if [ ! -s bin/ucore.img ] || [ ! -s bin/sfs.img ]; then
+    echo "build failed: bin/ucore.img or bin/sfs.img is missing"
+    exit 1
+fi
+
+## run the injected kernel once; every check below looks at the same output
+run_qemu
 
 ## check now!!
 
-run_test -prog 'badsegment' -check default_check                \
-        'kernel_execve: pid = 2, name = "badsegment".'          \
-        'init check memory pass.'
-
-run_test -prog 'divzero' -check default_check                   \
-        'kernel_execve: pid = 2, name = "divzero".'             \
-        'value is -1.'                                          \
-        'init check memory pass.'
-
-run_test -prog 'softint' -check default_check                   \
-        'kernel_execve: pid = 2, name = "softint".'             \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'
+pts=10
+quick_check 'sh execve'                          \
+    'vfs: mount disk0.'                                 \
+    'kernel_execve: pid = 2, name = "sh".'
 
 pts=10
+quick_check 'user sh'                            \
+    'user sh is running!!!'
 
-run_test -prog 'faultread'  -check default_check                \
-        'kernel_execve: pid = 2, name = "faultread".'           \
-    ! - 'user panic at .*'
-
-run_test -prog 'faultreadkernel' -check default_check           \
-        'kernel_execve: pid = 2, name = "faultreadkernel".'     \
-    ! - 'user panic at .*'
-
-run_test -prog 'hello' -check default_check                     \
-        'kernel_execve: pid = 2, name = "hello".'               \
-        'Hello world!!.'                                        \
-        'I am process 2.'                                       \
-        'hello pass.'
-
-run_test -prog 'testbss' -check default_check                   \
-        'kernel_execve: pid = 2, name = "testbss".'             \
-        'Making sure bss works right...'                        \
-        'Yes, good.  Now doing a wild write off the end...'     \
-        'testbss may pass.'                                     \
-    ! - 'user panic at .*'
-
-run_test -prog 'pgdir' -check default_check                     \
-        'kernel_execve: pid = 2, name = "pgdir".'               \
-        'I am 2, print pgdir.'                                  \
-        'init check memory pass.'
-
-run_test -prog 'yield' -check default_check                     \
-        'kernel_execve: pid = 2, name = "yield".'               \
-        'Hello, I am process 2.'                                \
-        'Back in process 2, iteration 0.'                       \
-        'Back in process 2, iteration 1.'                       \
-        'Back in process 2, iteration 2.'                       \
-        'Back in process 2, iteration 3.'                       \
-        'Back in process 2, iteration 4.'                       \
-        'All done in process 2.'                                \
-        'yield pass.'
-
-run_test -prog 'badarg' -check default_check                    \
-        'kernel_execve: pid = 2, name = "badarg".'              \
-        'fork ok.'                                              \
-        'badarg pass.'                                          \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'user panic at .*'
-
-pts=10
-
-run_test -prog 'exit'  -check default_check                     \
-        'kernel_execve: pid = 2, name = "exit".'                \
-        'I am the parent. Forking the child...'                 \
-        'I am the parent, waiting now..'                        \
-        'I am the child.'                                       \
-      - 'waitpid.*ok.*'                                         \
-        'exit pass.'                                            \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'user panic at .*'
-
-run_test -prog 'spin'  -check default_check                     \
-        'kernel_execve: pid = 2, name = "spin".'                \
-        'I am the parent. Forking the child...'                 \
-        'I am the parent. Running the child...'                 \
-        'I am the child. spinning ...'                          \
-        'I am the parent.  Killing the child...'                \
-        'kill returns 0'                                        \
-        'wait returns 0'                                        \
-        'spin may pass.'                                        \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'user panic at .*'
+pts=25
+quick_check 'SFS read path'                      \
+    '[Test 1] SFS Read: PASS'
 
 pts=15
+quick_check 'load_icode / sh runs hello'         \
+    'Hello world!!.'                                    \
+    'hello pass.'
 
-run_test -prog 'forktest'   -check default_check                \
-        'kernel_execve: pid = 2, name = "forktest".'            \
-        'I am child 31'                                         \
-        'I am child 19'                                         \
-        'I am child 13'                                         \
-        'I am child 0'                                          \
-        'forktest pass.'                                        \
-        'all user-mode processes have quit.'                    \
-        'init check memory pass.'                               \
-    ! - 'fork claimed to work [0-9]+ times!'                    \
-    ! - 'wait stopped early'                                    \
-    ! - 'wait got too many'                                     \
-    ! - 'user panic at .*'
+pts=20
+quick_check 'fork / wait / file table'           \
+    'exit pass.'                                        \
+    'forktest pass.'
 
+pts=10
+quick_check 'yield / scheduler'                  \
+    'yield pass.'
+
+pts=10
+check_result 'no kernel failures' check_no_faults
+
+## print final-score
 show_final
