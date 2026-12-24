@@ -95,12 +95,113 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab6 function1-2 2511107 update interrupt_handler
+
+//lab3 请补充你在lab3中的代码
+//lab3 function2 2511592 2513411
+void interrupt_handler(struct trapframe *tf) {
+    // 最高位表示这是中断，去掉它后用剩下的编号判断中断来源。
+    uintptr_t cause = tf->cause & ~((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1));
+
+    switch (cause) {
+    case IRQ_S_TIMER:
+        // 先预约下一次时钟中断，再把这次节拍计入总数。
+        clock_set_next_event();
+        ticks++;
+        if (current != NULL)
+        {
+            // 通知当前调度类处理节拍，时间片耗尽时由它标记需要调度。
+            sched_class_proc_tick(current);
+        }
+        // 保留 Lab3 的定期输出，每累计 TICK_NUM 次节拍打印一次。
+        if (ticks % TICK_NUM == 0) {
+            print_ticks();
+        }
+        break;
+    case IRQ_U_SOFT:
+        cprintf("User software interrupt\n");
+        break;
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_H_SOFT:
+        cprintf("Hypervisor software interrupt\n");
+        break;
+    case IRQ_M_SOFT:
+        cprintf("Machine software interrupt\n");
+        break;
+    case IRQ_U_TIMER:
+        cprintf("User timer interrupt\n");
+        break;
+    case IRQ_H_TIMER:
+        cprintf("Hypervisor timer interrupt\n");
+        break;
+    case IRQ_M_TIMER:
+        cprintf("Machine timer interrupt\n");
+        break;
+    case IRQ_U_EXT:
+        cprintf("User external interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    case IRQ_H_EXT:
+        cprintf("Hypervisor external interrupt\n");
+        break;
+    case IRQ_M_EXT:
+        cprintf("Machine external interrupt\n");
+        break;
+    case IRQ_COP:
+        cprintf("Coprocessor interrupt\n");
+        break;
+    case IRQ_HOST:
+        cprintf("Host interrupt\n");
+        break;
+    default:
+        cprintf("Unknown interrupt: cause %lu\n", (unsigned long)cause);
+        print_trapframe(tf);
+        break;
+    }
+}
 
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
 
 //lab5 请补充你在lab5中的代码
+
+//lab5 function1 2511107 update exception_handler
+void exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        tf->epc += 4;
+        syscall();
+        return;
+    case CAUSE_ILLEGAL_INSTRUCTION:
+    case CAUSE_BREAKPOINT:
+        if (trap_in_kernel(tf))
+        {
+            const char *kind = tf->cause == CAUSE_BREAKPOINT
+                ? "Breakpoint" : "Illegal instruction";
+            cprintf("%s at %p\n", kind, (void *)tf->epc);
+            uint16_t instruction = *(const uint16_t *)tf->epc;
+            //先检查最低两位，知道当前指令占多少字节，再让返回地址加上对应长度。
+            tf->epc += (instruction & 3) == 3 ? 4 : 2;
+            return;
+        }
+        break;
+    }
+
+    print_trapframe(tf);
+    //如果异常来自用户态，并且存在当前进程，
+    //就调用 do_exit() 结束当前进程。-E_KILLED 是传给退出函数的错误码。
+    if (!trap_in_kernel(tf) && current != NULL)
+    {
+        do_exit(-E_KILLED);
+    }
+    panic("unhandled trap");
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)
