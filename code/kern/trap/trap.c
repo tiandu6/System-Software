@@ -113,10 +113,6 @@ void interrupt_handler(struct trapframe *tf) {
             // 通知当前调度类处理节拍，时间片耗尽时由它标记需要调度。
             sched_class_proc_tick(current);
         }
-        // 保留 Lab3 的定期输出，每累计 TICK_NUM 次节拍打印一次。
-        if (ticks % TICK_NUM == 0) {
-            print_ticks();
-        }
         break;
     case IRQ_U_SOFT:
         cprintf("User software interrupt\n");

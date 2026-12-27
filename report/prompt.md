@@ -122,3 +122,36 @@ void interrupt_handler(struct trapframe *tf);
 - 保证先进先出的调度顺序，各项调度操作的时间复杂度为 O(1)。
 - 不在调度类内部直接执行进程切换，不干扰通用调度框架对空闲进程的处理。
 - 保持现有工程的代码风格及接口兼容性。
+
+# 功能模块三
+
+## [PROMPT]
+
+帮我补全 Lab6 模块三的 Stride Scheduling 调度算法，实现 `kern/schedule/default_sched_stride.c` 里的六个调度函数并注册 `stride_sched_class`，再把 `kern/schedule/sched.c` 里 `sched_init` 选用的调度类切换到它。直接改项目文件，保留 lab6 标记，把 `YOUR CODE` 换成 2513411。模块一、模块二、Makefile 和评测脚本不要动。
+
+## [RELY]
+
+模块一已经在进程初始化时准备好了调度字段，时钟中断也会把节拍传给调度类。调度类和运行队列定义在 `sched.h` 和 `default_sched.h`，进程控制块在 `proc.h`，斜堆接口在 `skew_heap.h`，写之前先看一下这些文件。
+
+## [GUARANTEE]
+
+```c
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+```
+
+## [SPECIFICATION]
+
+我理解的流程是：用斜堆维护可运行进程，每次选出当前 stride 最小的进程并按优先级增加它的步长，时钟节拍到了再扣减时间片、用完就标记重新调度。需要注意：
+
+- 优先队列用 `skew_heap.h` 提供的斜堆来维护，队列为空时选择函数返回空指针。你检查一下斜堆合并时对比较函数返回值的判断方式，别返回错值。
+- 进程的 stride 是无符号数，会回绕，比较大小时要按有符号差值来判，步长上限也按这个要求来定。
+- 进程优先级可能为零，算步长前要处理掉，避免除零。
+- 入队时如果时间片无效或已经用完，就重置为队列的最大时间片，同时保持队列指针、堆根和进程计数一致。
+- 调度类的名字要和评测测试里检查的一致，你对照测试文件确认一下。
+
+写完后编译，跑 `make qemu` 看看 `priority` 的输出比例，再跑 `make grade`，把结果告诉我。如果有我没提到但会出问题的地方，也一起说。
