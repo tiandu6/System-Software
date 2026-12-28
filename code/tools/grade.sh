@@ -23,8 +23,6 @@ make_print() {
     echo `$make $makeopts print-$1`
 }
 
-echo `$make`
-
 ## command tools
 awk='awk'
 bc='bc'
@@ -254,13 +252,14 @@ check_regexps() {
 }
 
 run_test() {
-    # usage: run_test [-tag <tag>] [-Ddef...] [-check <check>] checkargs ...
+    # usage: run_test [-tag <tag>] [-prog <prog>] [-Ddef...] [-check <check>] checkargs ...
     tag=
+    prog=
     check=check_regexps
     while true; do
         select=
         case $1 in
-            -tag)
+            -tag|-prog)
                 select=`expr substr $1 2 ${#1}`
                 eval $select='$2'
                 ;;
@@ -282,8 +281,17 @@ run_test() {
         shift
     fi
 
-    $make $makeopts touch > /dev/null 2>&1
-    build_run "$tag" "$defs"
+    if [ -z "$prog" ]; then
+        $make $makeopts touch > /dev/null 2>&1
+        args="$defs"
+    else
+        if [ -z "$tag" ]; then
+            tag="$prog"
+        fi
+        args="build-$prog $defs"
+    fi
+
+    build_run "$tag" "$args"
 
     check_result 'check result' "$check" "$@"
 }
@@ -316,31 +324,49 @@ osimg=$(make_print ucoreimg)
 swapimg=$(make_print swapimg)
 
 ## set default qemu-options
+# qemuopts="-hda $osimg -drive file=$swapimg,media=disk,cache=writeback"
 qemuopts="-machine virt -nographic -bios default -device loader,file=bin/ucore.img,addr=0x80200000"
 
 ## set break-function, default is readline
 brkfun=readline
 
-run_qemu
+default_check() {
+    pts=10
+    quick_check 'RR Scheduler'                                  \
+    '[Test RR Scheduler] PASS'
+
+    pts=10
+    quick_check 'Stride Scheduler'                              \
+    '[Test Stride Scheduler] PASS'
+
+    pts=30
+    check_regexps "$@"
+
+    pts=10
+    quick_check 'check output'                                  \
+    'memory management: default_pmm_manager'                    \
+    'check_alloc_page() succeeded!'                             \
+    'check_pgdir() succeeded!'                                  \
+    'check_boot_pgdir() succeeded!'                             \
+    'kmalloc_init() succeeded!'                                 \
+    'check_vma_struct() succeeded!'                             \
+    'check_vmm() succeeded.'                                    \
+    '++ setup timer interrupts'
+}
 
 ## check now!!
+run_test -prog 'priority'      -check default_check             \
+        'kernel_execve: pid = 2, name = "priority".'            \
+        'main: fork ok,now need to wait pids.'                  \
+        'set priority to 5'                                     \
+        'set priority to 4'                                     \
+        'set priority to 3'                                     \
+        'set priority to 2'                                     \
+        'set priority to 1'                                     \
+        'all user-mode processes have quit.'                    \
+        'init check memory pass.'                               \
+    ! - 'user panic at .*'
 
-# quick_run 'Check VMM'
-
-pts=10
-quick_check 'check PMM'                                     \
-    '[Test PMM] PASS'
-
-pts=10
-quick_check 'check Process Create'                          \
-    '[Test Process Create] PASS'
-
-pts=10
-quick_check 'check Schedule'                                \
-    '[Test Schedule] PASS'                                   \
-    'this initproc, pid = 1, name = "init"'                 \
-    'To U: "Hello world!!".'                                \
-    'To U: "en.., Bye, Bye. :)"'
 
 ## print final-score
 show_final

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(lab4 C)
+project(lab6 C)
 
 set(CMAKE_C_STANDARD 11)
 
@@ -14,11 +14,14 @@ include_directories(kern/mm)
 include_directories(kern/process)
 include_directories(kern/schedule)
 include_directories(kern/sync)
+include_directories(kern/syscall)
 include_directories(kern/trap)
 include_directories(libs)
 include_directories(tools)
+include_directories(user)
+include_directories(user/libs)
 
-add_executable(lab4
+add_executable(lab6
         kern/debug/assert.h
         kern/debug/kdebug.c
         kern/debug/kdebug.h
@@ -59,9 +62,13 @@ add_executable(lab4
         kern/mm/vmm.h
         kern/process/proc.c
         kern/process/proc.h
+        kern/schedule/default_sched.h
+        kern/schedule/default_sched_stride.c
         kern/schedule/sched.c
         kern/schedule/sched.h
         kern/sync/sync.h
+        kern/syscall/syscall.c
+        kern/syscall/syscall.h
         kern/trap/trap.c
         kern/trap/trap.h
         libs/atomic.h
@@ -74,10 +81,36 @@ add_executable(lab4
         libs/rand.c
         libs/riscv.h
         libs/sbi.h
+        libs/skew_heap.h
         libs/stdarg.h
         libs/stdio.h
         libs/stdlib.h
         libs/string.c
         libs/string.h
+        libs/unistd.h
         tools/sign.c
-        tools/vector.c)
+        tools/vector.c
+        user/libs/panic.c
+        user/libs/stdio.c
+        user/libs/syscall.c
+        user/libs/syscall.h
+        user/libs/ulib.c
+        user/libs/ulib.h
+        user/libs/umain.c
+        user/badarg.c
+        user/badsegment.c
+        user/divzero.c
+        user/exit.c
+        user/faultread.c
+        user/faultreadkernel.c
+        user/forktest.c
+        user/forktree.c
+        user/hello.c
+        user/matrix.c
+        user/pgdir.c
+        user/priority.c
+        user/softint.c
+        user/spin.c
+        user/testbss.c
+        user/waitkill.c
+        user/yield.c)

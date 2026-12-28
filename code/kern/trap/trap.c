@@ -1,14 +1,21 @@
-#include <assert.h>
-#include <clock.h>
-#include <console.h>
 #include <defs.h>
-#include <kdebug.h>
-#include <memlayout.h>
 #include <mmu.h>
+#include <memlayout.h>
+#include <clock.h>
+#include <trap.h>
 #include <riscv.h>
 #include <stdio.h>
-#include <trap.h>
+#include <assert.h>
+#include <console.h>
 #include <vmm.h>
+#include <kdebug.h>
+#include <unistd.h>
+#include <syscall.h>
+#include <error.h>
+#include <sched.h>
+#include <sync.h>
+#include <sbi.h>
+#include <proc.h>
 
 #define TICK_NUM 100
 
@@ -21,8 +28,7 @@ static void print_ticks()
 #endif
 }
 
-/* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S
- */
+/* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S */
 void idt_init(void)
 {
     extern void __alltraps(void);
@@ -35,13 +41,19 @@ void idt_init(void)
     set_csr(sstatus, SSTATUS_SUM);
 }
 
+/* trap_in_kernel - test if trap happened in kernel */
+bool trap_in_kernel(struct trapframe *tf)
+{
+    return (tf->status & SSTATUS_SPP) != 0;
+}
+
 void print_trapframe(struct trapframe *tf)
 {
     cprintf("trapframe at %p\n", tf);
     print_regs(&tf->gpr);
     cprintf("  status   0x%08x\n", tf->status);
     cprintf("  epc      0x%08x\n", tf->epc);
-    cprintf("  badvaddr 0x%08x\n", tf->badvaddr);
+    cprintf("  tval 0x%08x\n", tf->tval);
     cprintf("  cause    0x%08x\n", tf->cause);
 }
 
@@ -83,26 +95,23 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
+//lab6 function1-2 2511107 update interrupt_handler
+
 //lab3 请补充你在lab3中的代码
 //lab3 function2 2511592 2513411
-#include <sbi.h>
-
-#ifndef SHUTDOWN_AFTER
-#define SHUTDOWN_AFTER 10
-#endif
-
 void interrupt_handler(struct trapframe *tf) {
+    // 最高位表示这是中断，去掉它后用剩下的编号判断中断来源。
     uintptr_t cause = tf->cause & ~((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1));
 
     switch (cause) {
     case IRQ_S_TIMER:
+        // 先预约下一次时钟中断，再把这次节拍计入总数。
         clock_set_next_event();
         ticks++;
-        if (ticks % TICK_NUM == 0) {
-            print_ticks();
-            if (ticks / TICK_NUM >= SHUTDOWN_AFTER) {
-                sbi_shutdown();
-            }
+        if (current != NULL)
+        {
+            // 通知当前调度类处理节拍，时间片耗尽时由它标记需要调度。
+            sched_class_proc_tick(current);
         }
         break;
     case IRQ_U_SOFT:
@@ -151,46 +160,48 @@ void interrupt_handler(struct trapframe *tf) {
     }
 }
 
-void exception_handler(struct trapframe *tf) {
-    switch (tf->cause) {
-    case CAUSE_ILLEGAL_INSTRUCTION:
-        cprintf("Illegal instruction at %p\n", (void *)tf->epc);
-        break;
-    case CAUSE_BREAKPOINT:
-        cprintf("Breakpoint at %p\n", (void *)tf->epc);
-        break;
-    default:
-        print_trapframe(tf);
-        return;
-    }
-
-    /* The lab recovers from 16-bit and 32-bit instructions only. */
-    uint16_t instruction = *(const uint16_t *)tf->epc;
-    tf->epc += (instruction & 0x3) == 0x3 ? 4 : 2;
-}
+void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
 
-static inline void trap_dispatch(struct trapframe *tf) {
-    if ((intptr_t)tf->cause < 0) {
-        // interrupts
-        interrupt_handler(tf);
-    } else {
-        // exceptions
-        exception_handler(tf);
-    }
-}
+//lab5 请补充你在lab5中的代码
 
-
-
-/* *
- * trap - handles or dispatches an exception/interrupt. if and when trap()
- * returns,
- * the code in kern/trap/trapentry.S restores the old CPU state saved in the
- * trapframe and then uses the iret instruction to return from the exception.
- * */
-void trap(struct trapframe *tf)
+//lab5 function1 2511107 update exception_handler
+void exception_handler(struct trapframe *tf)
 {
-    // dispatch based on what type of trap occurred
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        tf->epc += 4;
+        syscall();
+        return;
+    case CAUSE_ILLEGAL_INSTRUCTION:
+    case CAUSE_BREAKPOINT:
+        if (trap_in_kernel(tf))
+        {
+            const char *kind = tf->cause == CAUSE_BREAKPOINT
+                ? "Breakpoint" : "Illegal instruction";
+            cprintf("%s at %p\n", kind, (void *)tf->epc);
+            uint16_t instruction = *(const uint16_t *)tf->epc;
+            //先检查最低两位，知道当前指令占多少字节，再让返回地址加上对应长度。
+            tf->epc += (instruction & 3) == 3 ? 4 : 2;
+            return;
+        }
+        break;
+    }
+
+    print_trapframe(tf);
+    //如果异常来自用户态，并且存在当前进程，
+    //就调用 do_exit() 结束当前进程。-E_KILLED 是传给退出函数的错误码。
+    if (!trap_in_kernel(tf) && current != NULL)
+    {
+        do_exit(-E_KILLED);
+    }
+    panic("unhandled trap");
+}
+
+
+static inline void trap_dispatch(struct trapframe *tf)
+{
     if ((intptr_t)tf->cause < 0)
     {
         // interrupts
@@ -200,5 +211,42 @@ void trap(struct trapframe *tf)
     {
         // exceptions
         exception_handler(tf);
+    }
+}
+
+/* *
+ * trap - handles or dispatches an exception/interrupt. if and when trap() returns,
+ * the code in kern/trap/trapentry.S restores the old CPU state saved in the
+ * trapframe and then uses the iret instruction to return from the exception.
+ * */
+void trap(struct trapframe *tf)
+{
+    // dispatch based on what type of trap occurred
+    //    cputs("some trap");
+    if (current == NULL)
+    {
+        trap_dispatch(tf);
+    }
+    else
+    {
+        struct trapframe *otf = current->tf;
+        current->tf = tf;
+
+        bool in_kernel = trap_in_kernel(tf);
+
+        trap_dispatch(tf);
+
+        current->tf = otf;
+        if (!in_kernel)
+        {
+            if (current->flags & PF_EXITING)
+            {
+                do_exit(-E_KILLED);
+            }
+            if (current->need_resched)
+            {
+                schedule();
+            }
+        }
     }
 }
