@@ -58,7 +58,7 @@ void interrupt_handler(struct trapframe *tf);
 1. `alloc_proc()` 保留上一实验的初始化，再初始化运行队列归属、链表和斜堆节点，以及时间片、stride 和默认优先级。入队由唤醒或调度流程负责。时钟中断仍预约下一次事件并增加计数，有当前进程才转发节拍。
 2. `struct sched_class` 用函数指针提供五项操作。启动时调用 `init`，唤醒和重新调度时用 `enqueue`，选人时先用 `pick_next` 再用 `dequeue`，时钟到来时用 `proc_tick`。把这些操作挂在调度类上，通用代码就能用同一套接口调用不同算法。
 3. 本组 Lab5 的 `schedule()` 遍历全局进程链表找可运行进程，源码里没有独立的 `struct run_queue`。Lab6 把候选进程放进运行队列，记录队列人数和时间片上限。RR 通过链表取队首，Stride 通过斜堆取最小 stride，两种容器各由对应算法使用。
-4. `kern_init()` 在 `proc_init()`、`clock_init()` 之前调用 `sched_init()`。它选用 `default_sched_class`，设置时间片上限，再调该类的 `init`。Lab6 的 `wakeup_proc()` 会把新唤醒且未在运行的普通进程入队，`schedule()` 则通过队列接口重排当前进程并选出下一个。切换 Stride 时，注册 `stride_sched_class`，在 `sched_init()` 选用它，唤醒和调度流程可以继续共用。
+4. `kern_init()` 在 `proc_init()`、`clock_init()` 之前调用 `sched_init()`。它设置时间片上限，再调用所选调度类的 `init`。模块二联调时选用 `default_sched_class`，合并版选用 `stride_sched_class`。Lab6 的 `wakeup_proc()` 会把新唤醒且未在运行的普通进程入队，`schedule()` 则通过队列接口重排当前进程并选出下一个。切换 Stride 时，注册 `stride_sched_class`，在 `sched_init()` 选用它，唤醒和调度流程可以继续共用。
 5. `need_resched` 表示当前进程需要重新参加调度。用户态发生 Trap 时，在返回用户态前检查这个标记。空闲进程在 `cpu_idle()` 中检查。调度发生时会清除标记，选不到可运行进程就运行 `idleproc`。
 
 ```mermaid
@@ -125,7 +125,7 @@ void interrupt_handler(struct trapframe *tf);
 
 #### 最终结果
 
-临时副本在 QEMU 中启动并运行 `priority`，观察到了调度类收到节拍、子进程退出和内存自检通过。正式评分等模块二、三合并后运行。
+模块一联调时，我在 QEMU 中观察到测试调度器收到时钟节拍，子进程正常退出。三个模块合并后，正式评分中的主线测试全部通过。
 
 ### 功能模块二：Round Robin 调度算法
 
@@ -153,13 +153,9 @@ RR 使用双向循环链表维护运行队列，按照先进先出的顺序调�
 
 最后通过 `default_sched_class` 注册上述五个接口，由通用调度框架负责空闲进程处理和实际进程切换。所有操作的时间复杂度均为 O(1)。
 
-#### make grade 测试结果及 QEMU 调度现象
+#### QEMU 调度现象
 
-在临时副本中执行 `make grade`，输出如下。  
-![makegrade结果](./Image/RoundRobin.png)  
-得分60/60。  
-
-在 QEMU 中运行 `priority.c`，得到以下关键输出。
+在临时副本的 `sched_init()` 中选用 `default_sched_class`，先执行 `make build-priority`，再执行 `make qemu`。五个子进程的输出如下。
 
 ```
 sched class: RR_scheduler
@@ -197,7 +193,13 @@ init check memory pass.
 - **时间片过小**：进程轮转更加频繁，响应速度提高，但上下文切换开销增大，降低有效 CPU 利用率。
 - **时间片适中**：能够兼顾系统响应速度和 CPU 利用率。
 
-本实验中 `MAX_TIME_SLICE` 为 5，每秒约产生 100 次时钟中断，因此一个完整时间片约为 50 ms，在进程公平性和调度开销之间取得了一定的平衡。
+本实验中 `MAX_TIME_SLICE` 为 5，每秒约产生 100 次时钟中断，一个完整时间片约为 50 ms。
+
+#### 拓展思考
+
+要支持优先级 RR，我会在提示词里要求为各优先级建立队列，先从最高优先级的非空队列取进程，同一优先级内继续轮转。还可以让等待过久的进程临时提升优先级，并测试低优先级进程最终能否运行。
+
+当前实现按单核设计，关本地中断只能保护当前 CPU 的操作。要支持多核，提示词里需要明确每个 CPU 的运行队列及其锁，规定迁移时的加锁顺序，避免同一个进程被两个 CPU 同时选中，并加入负载均衡和并发入队测试。
 
 #### 最终提示词
 
@@ -368,7 +370,7 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 
 1. 第一版按提示词写出 `default_sched_stride.c` 并在 `sched_init` 切换到 `stride_sched_class`。在 WSL 下编译遇到旧代码里的指针类型告警和评分脚本换行符问题，处理后正常通过了编译。
 2. 第一次运行 `make grade` 时，Stride 调度器单元测试已经通过，但 `priority` 在第 100 个时钟节拍就提前退出了。排查发现 `trap.c` 里保留的 `print_ticks` 在评分宏开启时会主动触发异常，去掉该调用后 `priority` 得以跑满。
-3. 重新在 QEMU 中运行 `priority`，五个优先级从 1 到 5 的子进程都正常结束，输出的调度比例为 1 1 2 2 3，与预期一致。
+3. 重新在 QEMU 中运行 `priority`，五个优先级从 1 到 5 的子进程都正常结束。这次打印的归一化取整结果是 1 1 2 2 3，优先级较高的进程累计执行次数更多。
 
 #### 最终结果
 
@@ -419,11 +421,17 @@ Stride 调度器的初始化、入队、出队、选人和时钟节拍逻辑全�
 
 ## 五、测试与验证
 
-三个模块合并后，在 WSL 的 QEMU 环境中运行 `priority` 和 `make grade`。`priority` 启动的五个子进程优先级从 1 到 5，实测累计执行次数依次增加，输出 `sched result: 1 1 2 2 3`，所有用户进程正常退出且内存检查通过。评分脚本中 `RR Scheduler`、`Stride Scheduler`、`priority` 检查和启动输出四项全部通过，总分为 60/60。
+在 `code` 目录先执行 `make build-priority`，再执行 `make qemu` 观察 Stride 调度，最后执行 `make grade` 评分。
+
+**测试截图：**
+
+![QEMU 运行 Stride 调度器结果](./Image/StrideQemu.png)
+
+QEMU 中的进程正常退出，内存检查通过。图中归一化取整的结果为 `1 1 2 2 3`，复跑得到 `1 2 2 3 3`，两次的累计执行次数都随优先级提高而增加。
 
 ![make grade 评分结果](./Image/StrideGrade.png)
 
-![QEMU 运行 Stride 调度器结果](./Image/StrideQemu.png)
+评分的四项检查全部通过，总分为 60/60。
 
 ## 六、实验总结与收获
 
