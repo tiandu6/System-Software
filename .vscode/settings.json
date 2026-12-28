@@ -1,3 +1,8 @@
 {
-    "cmake.sourceDirectory": "/mnt/d/系统软件基础实验/System-Software/code"
+    "cmake.sourceDirectory": "/mnt/d/系统软件基础实验/System-Software/code",
+    "cmake.configureOnOpen": false,
+    "C_Cpp.default.compilerPath": "/usr/bin/riscv64-unknown-elf-gcc",
+    "C_Cpp.default.compileCommands": [
+        "${workspaceFolder}/.vscode/compile_commands.json"
+    ]
 }

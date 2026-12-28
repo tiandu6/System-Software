@@ -113,6 +113,12 @@ void interrupt_handler(struct trapframe *tf) {
             // 通知当前调度类处理节拍，时间片耗尽时由它标记需要调度。
             sched_class_proc_tick(current);
         }
+#ifndef DEBUG_GRADE
+        // 普通运行时保留节拍输出；评分需要等待 priority 和回收检查跑完。
+        if (ticks % TICK_NUM == 0) {
+            print_ticks();
+        }
+#endif
         break;
     case IRQ_U_SOFT:
         cprintf("User software interrupt\n");
